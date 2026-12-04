@@ -100,7 +100,7 @@ impl App {
                 item(401, 9, 32, 36),
                 Action::CustomColor,
                 "",
-                Some(Icon::Plus),
+                Some(Icon::Palette),
                 Style::Quiet,
             ));
             let (icon, action) = if sel.pin_target.is_some() {
@@ -374,22 +374,34 @@ impl App {
             return Vec::new();
         };
         let s = |x| ui::scale(input.scale, x);
-        vec![
+        let is_palette = input.palette.is_some();
+        let (cancel, apply, y) = if is_palette {
+            (187, 299, 331)
+        } else {
+            (279, 391, 114)
+        };
+        let mut buttons = vec![
             Button::new(
-                Rect::new(s(279), s(114), s(102), s(34)),
+                Rect::new(s(cancel), s(y), s(102), s(34)),
                 Action::InputCancel,
                 "Отмена",
                 None,
                 Style::Quiet,
             ),
             Button::new(
-                Rect::new(s(391), s(114), s(107), s(34)),
+                Rect::new(s(apply), s(y), s(if is_palette { 99 } else { 107 }), s(34)),
                 Action::InputOk,
                 "Готово",
                 None,
                 Style::Primary,
             ),
-        ]
+        ];
+        if is_palette {
+            for button in &mut buttons {
+                button.light = true;
+            }
+        }
+        buttons
     }
 
     pub(super) fn draw(&self, hwnd: HWND) {
@@ -407,11 +419,15 @@ impl App {
             } else if self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) {
                 let input = self.input.as_ref().unwrap();
                 let s = |x| ui::scale(input.scale, x);
+                if let Some(palette) = &input.palette {
+                    self.paint_palette(dc, input, palette);
+                    return;
+                }
                 fill(dc, client(hwnd), BACK);
                 outline(dc, client(hwnd), LINE, 1);
                 let caption = match input.kind {
                     InputKind::Folder => "Папка экспорта",
-                    InputKind::Color => "Цвет кисти · HEX",
+                    InputKind::Color => unreachable!(),
                     InputKind::Text(_) => "Текст на снимке",
                 };
                 label(
@@ -430,6 +446,55 @@ impl App {
                 self.paint_pin(dc, client(hwnd), pin);
             }
         });
+    }
+
+    fn paint_palette(&self, dc: HDC, input: &Input, palette: &ColorInput) {
+        use srez_ui::{ACCENT, INK, MUTED, PAPER, RULE};
+        let s = |number| ui::scale(input.scale, number);
+        let r = |x, y, w, h| Rect::new(s(x), s(y), s(w), s(h));
+        fill(dc, client(input.hwnd), PAPER);
+        outline(dc, client(input.hwnd), RULE, 1);
+        label(
+            dc,
+            r(22, 16, 286, 35),
+            "Цвет разметки",
+            s(21),
+            true,
+            INK,
+            false,
+        );
+        round(dc, r(346, 21, 52, 25), s(6), palette.picker.color(), RULE);
+        for (surface, frame) in [
+            (Surface::Plane, &palette.plane),
+            (Surface::Hue, &palette.hues),
+        ] {
+            let rect = input.palette_region(surface);
+            blit(dc, frame, rect);
+            outline(dc, rect.inset(-1), RULE, 1);
+            let p = palette.picker.cursor(surface, rect);
+            let cursor = if surface == Surface::Plane {
+                Rect::new(p.x - s(6), p.y - s(6), s(12), s(12))
+            } else {
+                Rect::new(p.x - s(4), rect.y - s(3), s(8), rect.h + s(6))
+            };
+            round(dc, cursor, s(3), (255, 255, 255), INK);
+            fill(dc, cursor.inset(s(3)), palette.picker.color());
+        }
+        label(dc, r(22, 331, 32, 34), "HEX", s(12), true, MUTED, false);
+        if palette.invalid_hex {
+            label(
+                dc,
+                r(22, 365, 170, 17),
+                "Формат #RRGGBB",
+                s(11),
+                false,
+                ACCENT,
+                false,
+            );
+        }
+        for button in self.input_layout() {
+            button.paint(dc, self.hover, input.scale);
+        }
     }
 
     fn paint_overlay(&self, dc: HDC, sel: &Selection, dirty: Rect) {
@@ -563,7 +628,7 @@ impl App {
             Action::Undo => Some("Отменить · Ctrl+Z"),
             Action::SaveShot => Some("Сохранить PNG · Ctrl+S"),
             Action::CopyShot => Some("Копировать · Ctrl+C"),
-            Action::CustomColor => Some("Свой цвет · HEX"),
+            Action::CustomColor => Some("Палитра цветов"),
             _ => None,
         });
         if let Some(caption) = caption {

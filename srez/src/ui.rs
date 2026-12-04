@@ -48,6 +48,7 @@ pub enum Icon {
     Stop,
     Grip,
     Plus,
+    Palette,
     Minus,
     Fit,
     Confirm,
@@ -299,6 +300,12 @@ pub fn draw_icon(dc: HDC, icon: Icon, r: Rect, ink: Color, background: Color) {
         Icon::Plus => {
             mark(&mut canvas, &[(5., 12.), (19., 12.)]);
             mark(&mut canvas, &[(12., 5.), (12., 19.)]);
+        }
+        Icon::Palette => {
+            canvas.rounded(Area(3, 3, 18, 18), 6., background, Some(ink));
+            for (x, y) in [(8, 8), (15, 8), (8, 15), (15, 15)] {
+                canvas.rounded(Area(x - 1, y - 1, 3, 3), 1.5, ink, None);
+            }
         }
         Icon::Minus => mark(&mut canvas, &[(5., 12.), (19., 12.)]),
         Icon::Fit => {

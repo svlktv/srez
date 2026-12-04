@@ -10,6 +10,7 @@ mod config;
 mod export;
 #[cfg(windows)]
 mod native;
+mod palette;
 mod settings;
 #[cfg(windows)]
 mod snipping;

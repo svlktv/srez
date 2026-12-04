@@ -135,12 +135,19 @@ pub enum Mark {
 }
 
 pub type Color = (u8, u8, u8);
-pub const COLORS: [Color; 5] = [
+pub const LEGACY_COLORS: [Color; 5] = [
     (251, 99, 106),
     (255, 190, 92),
     (118, 224, 195),
     (100, 163, 251),
     (249, 249, 250),
+];
+pub const COLORS: [Color; 5] = [
+    (248, 25, 30),
+    (255, 216, 0),
+    (0, 201, 88),
+    (0, 101, 255),
+    (255, 255, 255),
 ];
 
 pub fn paint_mark(frame: &mut Frame, mark: &Mark) {

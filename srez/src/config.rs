@@ -96,6 +96,8 @@ pub struct Config {
     pub stroke_width: u32,
     pub blur_width: u32,
     pub blur_strength: u32,
+    #[serde(default)]
+    pub(crate) palette_version: u32,
     pub mark_color: (u8, u8, u8),
     pub custom_color: (u8, u8, u8),
     pub last_mode: Mode,
@@ -126,7 +128,8 @@ impl Default for Config {
             stroke_width: 4,
             blur_width: 44,
             blur_strength: 15,
-            mark_color: (251, 99, 106),
+            palette_version: 1,
+            mark_color: crate::capture::COLORS[0],
             custom_color: (194, 68, 46),
             last_mode: Mode::Shot,
             folder: home.join("Videos").join("Срез"),
@@ -184,7 +187,23 @@ impl Config {
             config.remember_mode = true;
             config.editing_version = 1;
         }
+        config.migrate_palette();
         config
+    }
+
+    fn migrate_palette(&mut self) {
+        if self.palette_version == 0 {
+            use crate::capture::{COLORS, LEGACY_COLORS};
+            if self.mark_color != self.custom_color {
+                if let Some(index) = LEGACY_COLORS
+                    .iter()
+                    .position(|color| *color == self.mark_color)
+                {
+                    self.mark_color = COLORS[index];
+                }
+            }
+            self.palette_version = 1;
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -239,6 +258,18 @@ mod tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert!(config.take_snipping_shortcut);
         assert_eq!(config.capture_binding(), Hotkey::CAPTURE);
+    }
+
+    #[test]
+    fn migrating_presets_keeps_explicit_custom_colors() {
+        let mut preset: Config = serde_json::from_str(r#"{"mark_color":[251,99,106]}"#).unwrap();
+        preset.migrate_palette();
+        assert_eq!(preset.mark_color, crate::capture::COLORS[0]);
+        let mut custom: Config =
+            serde_json::from_str(r#"{"mark_color":[251,99,106],"custom_color":[251,99,106]}"#)
+                .unwrap();
+        custom.migrate_palette();
+        assert_eq!(custom.mark_color, (251, 99, 106));
     }
     #[test]
     fn restoring_windows_preserves_a_custom_capture_binding_and_the_pin_binding() {

@@ -8,6 +8,7 @@ use crate::capture::{self, Color, Frame, Mark, Point, Rect};
 use crate::config::{Config, Hotkey, Mode, Quality};
 use crate::export::{Clip, Format, Profile};
 use crate::native::*;
+use crate::palette::{self, Picker, Surface};
 use crate::ui::{self, Action, Tool};
 use crate::updates;
 use crate::video::{self, Event, Recording};
@@ -26,6 +27,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
@@ -168,6 +170,63 @@ struct Input {
     edit: HWND,
     scale: f32,
     font: HFONT,
+    palette: Option<ColorInput>,
+}
+struct ColorInput {
+    picker: Picker,
+    plane: Frame,
+    hues: Frame,
+    drag: Option<Surface>,
+    invalid_hex: bool,
+}
+impl ColorInput {
+    fn new(color: Color) -> Self {
+        let picker = Picker::from_rgb(color);
+        Self {
+            plane: picker.plane(),
+            hues: palette::hue_strip(),
+            picker,
+            drag: None,
+            invalid_hex: false,
+        }
+    }
+
+    fn change(&mut self, update: impl FnOnce(&mut Picker)) {
+        let hue = self.picker.hue();
+        update(&mut self.picker);
+        if self.picker.hue() != hue {
+            self.plane = self.picker.plane();
+        }
+        self.invalid_hex = false;
+    }
+}
+impl Input {
+    fn palette_region(&self, surface: Surface) -> Rect {
+        let r = match surface {
+            Surface::Plane => palette::PLANE,
+            Surface::Hue => palette::HUE,
+        };
+        let s = |value| ui::scale(self.scale, value);
+        Rect::new(s(r.x), s(r.y), s(r.w), s(r.h))
+    }
+
+    fn pick_color(&mut self, point: Point) {
+        let Some(surface) = self.palette.as_ref().and_then(|view| view.drag) else {
+            return;
+        };
+        let region = self.palette_region(surface);
+        let palette = self.palette.as_mut().unwrap();
+        palette.change(|picker| picker.pick(surface, region, point));
+        unsafe {
+            SetWindowTextW(self.edit, wide(palette.picker.hex()).as_ptr());
+        }
+    }
+
+    fn hex_value(&self) -> Option<Color> {
+        let mut text = [0; 8];
+        let len = unsafe { GetWindowTextW(self.edit, text.as_mut_ptr(), text.len() as i32) };
+        capture::parse_color(&String::from_utf16_lossy(&text[..len as usize]))
+    }
 }
 struct Preview {
     record: Recording,
@@ -413,8 +472,8 @@ unsafe fn make_icon(resource: usize) -> HICON {
         GetModuleHandleW(null()),
         std::ptr::without_provenance::<u16>(resource),
         IMAGE_ICON,
-        32,
-        32,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
         0,
     );
     if image.is_null() {
@@ -555,6 +614,22 @@ impl App {
                 self.draw(hwnd);
                 Some(0)
             }
+            WM_COMMAND if (w >> 16) as u16 == EN_CHANGE as u16 => {
+                if let Some(input) = self.input.as_mut().filter(|input| {
+                    input.hwnd == hwnd && input.edit as LPARAM == l && input.palette.is_some()
+                }) {
+                    if let Some(color) = input.hex_value() {
+                        input
+                            .palette
+                            .as_mut()
+                            .unwrap()
+                            .change(|picker| picker.set_rgb(color));
+                    }
+                    invalidate(hwnd);
+                    return Some(0);
+                }
+                None
+            }
             WM_LBUTTONDOWN => {
                 self.press(hwnd, point_from(l));
                 Some(0)
@@ -661,6 +736,13 @@ impl App {
             WM_CAPTURECHANGED if self.pins.contains_key(&(hwnd as isize)) => {
                 if let Some(pin) = self.pins.get_mut(&(hwnd as isize)) {
                     pin.drag = None;
+                }
+                Some(0)
+            }
+            WM_CAPTURECHANGED if self.input.as_ref().is_some_and(|input| input.hwnd == hwnd) => {
+                if let Some(palette) = self.input.as_mut().and_then(|input| input.palette.as_mut())
+                {
+                    palette.drag = None;
                 }
                 Some(0)
             }
@@ -1062,6 +1144,14 @@ fn set_u16<const N: usize>(dst: &mut [u16; N], s: &str) {
 impl App {
     fn press(&mut self, hwnd: HWND, p: Point) {
         if hwnd == self.overlay {
+            if self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.palette.is_some())
+            {
+                self.close_input(false);
+                return;
+            }
             let Some(selection) = self.selection.as_ref() else {
                 return;
             };
@@ -1177,6 +1267,23 @@ impl App {
         } else if self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) {
             if let Some(action) = ui::hit(&self.input_layout(), p) {
                 self.act(action, p);
+                return;
+            }
+            if let Some((input, surface)) = self
+                .input
+                .as_mut()
+                .filter(|i| i.palette.is_some())
+                .and_then(|input| {
+                    let surface = [Surface::Plane, Surface::Hue]
+                        .into_iter()
+                        .find(|&surface| input.palette_region(surface).contains(p))?;
+                    Some((input, surface))
+                })
+            {
+                input.palette.as_mut().unwrap().drag = Some(surface);
+                unsafe { SetCapture(hwnd) };
+                input.pick_color(p);
+                invalidate(hwnd);
             }
         } else if self.pins.contains_key(&(hwnd as isize)) {
             self.pin_press(hwnd, p);
@@ -1184,6 +1291,17 @@ impl App {
     }
 
     fn motion(&mut self, hwnd: HWND, p: Point) {
+        if let Some(input) = self.input.as_mut().filter(|input| {
+            input.hwnd == hwnd
+                && input
+                    .palette
+                    .as_ref()
+                    .is_some_and(|view| view.drag.is_some())
+        }) {
+            input.pick_color(p);
+            invalidate(hwnd);
+            return;
+        }
         if self.pins.contains_key(&(hwnd as isize)) {
             self.pin_motion(hwnd, p);
             return;
@@ -1267,6 +1385,19 @@ impl App {
     }
 
     fn release(&mut self, hwnd: HWND, p: Point) {
+        if let Some(input) = self.input.as_mut().filter(|input| {
+            input.hwnd == hwnd
+                && input
+                    .palette
+                    .as_ref()
+                    .is_some_and(|view| view.drag.is_some())
+        }) {
+            input.pick_color(p);
+            input.palette.as_mut().unwrap().drag = None;
+            unsafe { ReleaseCapture() };
+            invalidate(hwnd);
+            return;
+        }
         if let Some(pin) = self.pins.get_mut(&(hwnd as isize)) {
             if pin.drag.take().is_some() {
                 unsafe {
@@ -1541,6 +1672,12 @@ impl App {
     }
 
     fn key(&mut self, hwnd: HWND, key: u16) -> bool {
+        if self.input.as_ref().is_some_and(|input| input.hwnd == hwnd)
+            && matches!(key, VK_ESCAPE | VK_RETURN)
+        {
+            self.close_input(key == VK_RETURN);
+            return true;
+        }
         if hwnd == self.settings && key == VK_ESCAPE && self.listen.is_some() {
             self.cancel_remap();
             invalidate(hwnd);
@@ -1638,17 +1775,32 @@ impl App {
         }
         self.cancel_remap();
         let (m, _, work) = monitor(cursor());
-        let sf = monitor_scale(m);
-        let s = |x| ui::scale(sf, x);
-        let value = match kind {
-            InputKind::Folder => self.config.folder.as_os_str().to_owned(),
-            InputKind::Color => {
-                let (r, g, b) = self.config.custom_color;
-                format!("#{r:02X}{g:02X}{b:02X}").into()
-            }
-            InputKind::Text(_) => "".into(),
+        let (width, height) = if matches!(kind, InputKind::Color) {
+            (palette::WIDTH, palette::HEIGHT)
+        } else {
+            (520, 166)
         };
-        let rect = center(work, s(520), s(166));
+        let sf = fitting_scale(monitor_scale(m), work, width, height);
+        let s = |x| ui::scale(sf, x);
+        let mut palette = None;
+        let (value, field) = match kind {
+            InputKind::Folder => (
+                self.config.folder.as_os_str().to_owned(),
+                Rect::new(22, 64, 476, 33),
+            ),
+            InputKind::Text(_) => ("".into(), Rect::new(22, 64, 476, 33)),
+            InputKind::Color => {
+                let color = self
+                    .selection
+                    .as_ref()
+                    .map_or(self.config.custom_color, |sel| sel.color);
+                let input = ColorInput::new(color);
+                let value = input.picker.hex().into();
+                palette = Some(input);
+                (value, Rect::new(61, 331, 105, 34))
+            }
+        };
+        let rect = center(work, s(width), s(height));
         unsafe {
             let hwnd = make("Срез · Ввод", WS_EX_TOOLWINDOW | WS_EX_TOPMOST, rect);
             if hwnd.is_null() {
@@ -1659,10 +1811,10 @@ impl App {
                 wide("EDIT").as_ptr(),
                 wide(value).as_ptr(),
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-                s(22),
-                s(64),
-                s(476),
-                s(33),
+                s(field.x),
+                s(field.y),
+                s(field.w),
+                s(field.h),
                 hwnd,
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -1674,6 +1826,9 @@ impl App {
             }
             let font = make_font(s(16), false);
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
+            if palette.is_some() {
+                SendMessageW(edit, EM_SETLIMITTEXT, 7, 0);
+            }
             SendMessageW(edit, 0x00b1, 0, -1);
             self.input = Some(Input {
                 kind,
@@ -1681,6 +1836,7 @@ impl App {
                 edit,
                 scale: sf,
                 font,
+                palette,
             });
             place(hwnd, rect, true);
             foreground(hwnd);
@@ -1688,12 +1844,27 @@ impl App {
         }
     }
     fn close_input(&mut self, apply: bool) {
+        let palette_input = self
+            .input
+            .as_mut()
+            .filter(|input| apply && input.palette.is_some());
+        let color = if let Some(input) = palette_input {
+            let Some(color) = input.hex_value() else {
+                input.palette.as_mut().unwrap().invalid_hex = true;
+                invalidate(input.hwnd);
+                unsafe { SetFocus(input.edit) };
+                return;
+            };
+            Some(color)
+        } else {
+            None
+        };
         let Some(input) = self.input.take() else {
             return;
         };
         let mut value = Vec::new();
         unsafe {
-            if apply {
+            if apply && color.is_none() {
                 let len = GetWindowTextLengthW(input.edit);
                 value.resize((len + 1) as usize, 0);
                 GetWindowTextW(input.edit, value.as_mut_ptr(), len + 1);
@@ -1715,18 +1886,13 @@ impl App {
                 }
             }
             InputKind::Color => {
-                if apply {
-                    let text = String::from_utf16_lossy(&value);
-                    if let Some(color) = capture::parse_color(&text) {
-                        if let Some(sel) = self.selection.as_mut() {
-                            sel.color = color;
-                        }
-                        self.config.custom_color = color;
-                        self.config.mark_color = color;
-                        self.persist();
-                    } else {
-                        self.notice("Введи цвет в формате #RRGGBB, например #BE442E.");
+                if let Some(color) = color {
+                    if let Some(sel) = self.selection.as_mut() {
+                        sel.color = color;
                     }
+                    self.config.custom_color = color;
+                    self.config.mark_color = color;
+                    self.persist();
                 }
                 invalidate(self.overlay);
                 foreground(self.overlay);
