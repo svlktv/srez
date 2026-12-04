@@ -22,6 +22,7 @@ readme = (app / "README.txt").read_text(encoding="utf-8").replace(
 )
 (payload / "Readme.txt").write_bytes(("\ufeff" + readme.replace("\n", "\r\n")).encode("utf-8"))
 with zipfile.ZipFile(payload / "Srez-Sources.zip", "w", zipfile.ZIP_DEFLATED, 7, strict_timestamps=False) as source:
+    source.write(root / "LICENSE", "Source/LICENSE")
     source.write(ffmpeg_source, f"Source/FFmpeg/{ffmpeg_source.name}")
     source.write(root / "scripts/build-ffmpeg.sh", "Source/FFmpeg/build-ffmpeg.sh")
     with tarfile.open(ffmpeg_source) as archive:
