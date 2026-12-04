@@ -62,10 +62,14 @@ function Invoke-Installer($Action, $Target, $Name, $Properties) {
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
 $profilePath = Get-ItemPropertyValue $profileKey 'ProfileImagePath'
-$desktop = [Environment]::GetFolderPath('DesktopDirectory', 'DoNotVerify')
-$localData = [Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')
-if (!$desktop) { $desktop = Join-Path $profilePath 'Desktop' }
-if (!$localData) { $localData = Join-Path $profilePath 'AppData\Local' }
+$desktop = Join-Path $profilePath 'Desktop'
+$localData = Join-Path $profilePath 'AppData\Local'
+$env:USERPROFILE = $profilePath
+$env:LOCALAPPDATA = $localData
+$env:APPDATA = Join-Path $profilePath 'AppData\Roaming'
+$env:TEMP = Join-Path $localData 'Temp'
+$env:TMP = $env:TEMP
+$programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $settings = Join-Path $localData 'Srez\settings.json'
 $installKey = 'HKCU:\Software\Srez\Install'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -73,7 +77,7 @@ $current = Join-Path $directory 'current.msi'
 $previous = Join-Path $directory 'previous.msi'
 $currentProduct = Get-ProductCode $current
 $previousProduct = if (Test-Path $previous) { Get-ProductCode $previous }
-New-Item -ItemType Directory -Force $desktop, (Split-Path $settings) | Out-Null
+New-Item -ItemType Directory -Force $desktop, $programs, $env:TEMP, (Split-Path $settings) | Out-Null
 Set-Content $settings '{"remember_last_mode":true}'
 $settingsHash = (Get-FileHash $settings).Hash
 $fresh = Join-Path $localData 'Srez fresh install'
