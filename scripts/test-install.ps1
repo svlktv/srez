@@ -1,6 +1,7 @@
 param([switch]$StandardUser)
 
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
 $directory = $PSScriptRoot
 
 if (!$StandardUser) {
@@ -52,6 +53,13 @@ function Get-ProductState($Product) {
     $windowsInstaller.GetType().InvokeMember('ProductState', 'GetProperty', $null, $windowsInstaller, @($Product))
 }
 
+function Get-Sha256($Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [Convert]::ToBase64String($sha.ComputeHash($stream)) }
+    finally { $sha.Dispose(); $stream.Dispose() }
+}
+
 function Invoke-Installer($Action, $Target, $Name, $Properties) {
     $log = Join-Path $directory "$Name.log"
     $arguments = "/$Action `"$Target`" /qn /norestart /l*v `"$log`" $Properties"
@@ -79,7 +87,7 @@ $currentProduct = Get-ProductCode $current
 $previousProduct = if (Test-Path $previous) { Get-ProductCode $previous }
 New-Item -ItemType Directory -Force $desktop, $programs, $env:TEMP, (Split-Path $settings) | Out-Null
 Set-Content $settings '{"remember_last_mode":true}'
-$settingsHash = (Get-FileHash $settings).Hash
+$settingsHash = Get-Sha256 $settings
 $fresh = Join-Path $localData 'Srez fresh install'
 Invoke-Installer i $current 'fresh' "INSTALLFOLDER=`"$fresh`" ADDLOCAL=Core"
 if (!(Test-Path (Join-Path $fresh 'Srez.exe')) -or (Get-ProductState $currentProduct) -ne 5) { throw 'Fresh install failed.' }
@@ -93,7 +101,7 @@ foreach ($enabled in $true, $false) {
     $oldHash = $null
     if ($previousProduct -and $previousProduct -ne $currentProduct) {
         Invoke-Installer i $previous "previous-$enabled" "$location $options"
-        $oldHash = (Get-FileHash (Join-Path $folder 'Srez.exe')).Hash
+        $oldHash = Get-Sha256 (Join-Path $folder 'Srez.exe')
         $upgrade = if ($enabled) { "$location REINSTALL=ALL REINSTALLMODE=vomus" } else { '' }
         Invoke-Installer i $current "upgrade-$enabled" $upgrade
         if ((Get-ProductState $previousProduct) -eq 5) { throw 'Old product is still installed.' }
@@ -103,8 +111,8 @@ foreach ($enabled in $true, $false) {
     if ((Get-ProductState $currentProduct) -ne 5) { throw 'New product is not registered.' }
     if ((Get-ItemPropertyValue $installKey 'Path').TrimEnd('\') -ne $folder) { throw 'Install path changed.' }
     if (!(Test-Path (Join-Path $folder 'Srez.exe'))) { throw 'Executable was not installed.' }
-    if ($oldHash -and (Get-FileHash (Join-Path $folder 'Srez.exe')).Hash -eq $oldHash) { throw 'Executable was not updated.' }
-    if ((Get-FileHash $settings).Hash -ne $settingsHash) { throw 'Settings changed.' }
+    if ($oldHash -and (Get-Sha256 (Join-Path $folder 'Srez.exe')) -eq $oldHash) { throw 'Executable was not updated.' }
+    if ((Get-Sha256 $settings) -ne $settingsHash) { throw 'Settings changed.' }
     if ([bool](Get-ItemPropertyValue $runKey 'Srez' -ErrorAction SilentlyContinue) -ne $enabled) { throw 'Startup preference changed.' }
     if ((Test-Path (Join-Path $desktop '*(Srez).lnk')) -ne $enabled) { throw 'Desktop shortcut preference changed.' }
     Invoke-Installer x $currentProduct "uninstall-$enabled"

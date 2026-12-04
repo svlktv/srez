@@ -24,8 +24,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: packages
+        with:
+          path: dist/
+          key: srez-windows-${{ hashFiles('srez/**', 'srez-ui/**', 'srez-setup/**', 'release-version', 'release-revision', 'scripts/build-*.sh') }}
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends msitools wixl nasm
+        if: steps.packages.outputs.cache-hit != 'true'
       - run: ./scripts/build-release.sh
+        if: steps.packages.outputs.cache-hit != 'true'
       - uses: actions/upload-artifact@v4
         with:
           name: srez-windows
