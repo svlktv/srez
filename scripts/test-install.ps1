@@ -59,8 +59,13 @@ function Invoke-Installer($Action, $Target, $Name, $Properties) {
     if ($run.ExitCode -notin 0, 3010) { throw "$Name failed with code $($run.ExitCode)." }
 }
 
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+$profilePath = Get-ItemPropertyValue $profileKey 'ProfileImagePath'
 $desktop = [Environment]::GetFolderPath('DesktopDirectory', 'DoNotVerify')
-$localData = [Environment]::GetFolderPath('LocalApplicationData')
+$localData = [Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')
+if (!$desktop) { $desktop = Join-Path $profilePath 'Desktop' }
+if (!$localData) { $localData = Join-Path $profilePath 'AppData\Local' }
 $settings = Join-Path $localData 'Srez\settings.json'
 $installKey = 'HKCU:\Software\Srez\Install'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
