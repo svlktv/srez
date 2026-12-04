@@ -1,0 +1,457 @@
+use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+impl Point {
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn between(a: Point, b: Point) -> Self {
+        Self::new(
+            a.x.min(b.x),
+            a.y.min(b.y),
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
+        )
+    }
+    pub fn right(self) -> i32 {
+        self.x + self.w
+    }
+    pub fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+    pub fn contains(self, point: Point) -> bool {
+        (self.x..self.right()).contains(&point.x) && (self.y..self.bottom()).contains(&point.y)
+    }
+    pub fn offset(self, x: i32, y: i32) -> Self {
+        Self::new(self.x + x, self.y + y, self.w, self.h)
+    }
+    pub fn intersect(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self::new(
+            x,
+            y,
+            (self.right().min(other.right()) - x).max(0),
+            (self.bottom().min(other.bottom()) - y).max(0),
+        )
+    }
+    pub fn inset(self, margin: i32) -> Self {
+        Self::new(
+            self.x + margin,
+            self.y + margin,
+            self.w - 2 * margin,
+            self.h - 2 * margin,
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub w: i32,
+    pub h: i32,
+    pub data: Vec<u8>,
+}
+impl Frame {
+    pub fn new(w: i32, h: i32) -> Self {
+        let mut data = vec![0; w.max(0) as usize * h.max(0) as usize * 4];
+        for pixel in data.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Self { w, h, data }
+    }
+    pub fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.w, self.h)
+    }
+    pub fn crop(&self, area: Rect) -> Self {
+        let area = self.bounds().intersect(area);
+        let mut frame = Self::new(area.w, area.h);
+        for (row, dst) in frame
+            .data
+            .chunks_mut((area.w.max(1) * 4) as usize)
+            .enumerate()
+        {
+            let at = ((area.y + row as i32) * self.w + area.x) as usize * 4;
+            dst.copy_from_slice(&self.data[at..at + dst.len()]);
+        }
+        frame
+    }
+    pub fn darken(&self) -> Self {
+        let mut result = self.clone();
+        for pixel in result.data.chunks_exact_mut(4) {
+            for color in &mut pixel[..3] {
+                *color = (u16::from(*color) * 114 / 256) as u8;
+            }
+        }
+        result
+    }
+    pub fn set_opaque(&mut self) {
+        for pixel in self.data.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
+    pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut rgba = self.data.clone();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let file = std::fs::File::create(path).map_err(|err| err.to_string())?;
+        let mut encoder =
+            png::Encoder::new(std::io::BufWriter::new(file), self.w as u32, self.h as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&rgba))
+            .map_err(|err| err.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub enum Mark {
+    Pen(Vec<Point>, Color, u32),
+    Arrow(Point, Point, Color, u32),
+    Box(Rect, Color, u32),
+    Text(Point, String, Color),
+    Blur(Rect, u32),
+    BlurBrush(Vec<Point>, u32, u32),
+    Mask(Rect),
+}
+
+pub type Color = (u8, u8, u8);
+pub const COLORS: [Color; 5] = [
+    (251, 99, 106),
+    (255, 190, 92),
+    (118, 224, 195),
+    (100, 163, 251),
+    (249, 249, 250),
+];
+
+pub fn paint_mark(frame: &mut Frame, mark: &Mark) {
+    match mark {
+        Mark::Blur(rect, radius) => blur(frame, *rect, *radius),
+        Mark::BlurBrush(points, width, radius) => blur_brush(frame, points, *width, *radius),
+        Mark::Mask(rect) => {
+            let rect = frame.bounds().intersect(*rect);
+            for y in rect.y..rect.bottom() {
+                let row = ((y * frame.w + rect.x) * 4) as usize;
+                for p in frame.data[row..row + rect.w as usize * 4].chunks_exact_mut(4) {
+                    p.copy_from_slice(&[21, 20, 19, 255]);
+                }
+            }
+        }
+        Mark::Text(..) => {}
+        _ => {
+            let mut path = PathBuilder::new();
+            let (color, width) = match mark {
+                Mark::Pen(points, color, width) => {
+                    let Some(first) = points.first() else { return };
+                    path.move_to(first.x as f32, first.y as f32);
+                    for p in points {
+                        path.line_to(p.x as f32, p.y as f32);
+                    }
+                    if points.len() == 1 {
+                        path.line_to(first.x as f32 + 0.1, first.y as f32);
+                    }
+                    (*color, *width)
+                }
+                Mark::Arrow(a, b, color, width) => {
+                    let x = (b.x - a.x) as f32;
+                    let y = (b.y - a.y) as f32;
+                    let length = x.hypot(y);
+                    if length < 1.0 {
+                        return;
+                    }
+                    let (ux, uy) = (x / length, y / length);
+                    let head = (length * 0.40).min(9.0 + *width as f32 * 2.0);
+                    let (bx, by) = (b.x as f32, b.y as f32);
+                    path.move_to(a.x as f32, a.y as f32);
+                    path.line_to(bx, by);
+                    path.move_to(
+                        bx - ux * head + uy * head * 0.48,
+                        by - uy * head - ux * head * 0.48,
+                    );
+                    path.line_to(bx, by);
+                    path.line_to(
+                        bx - ux * head - uy * head * 0.48,
+                        by - uy * head + ux * head * 0.48,
+                    );
+                    (*color, *width)
+                }
+                Mark::Box(rect, color, width) => {
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                    ) {
+                        path.push_rect(rect);
+                    }
+                    (*color, *width)
+                }
+                _ => return,
+            };
+            let Some(path) = path.finish() else { return };
+            let Some(mut bitmap) =
+                PixmapMut::from_bytes(&mut frame.data, frame.w as u32, frame.h as u32)
+            else {
+                return;
+            };
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(color.2, color.1, color.0, 255);
+            let stroke = Stroke {
+                width: width as f32,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            bitmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+pub fn placed_toolbar(
+    target: Option<Rect>,
+    screen: Rect,
+    size: (i32, i32),
+    margin: i32,
+    dragged: Option<Point>,
+) -> Rect {
+    let (w, h) = size;
+    let (x, y) = if let Some(pos) = dragged {
+        (pos.x, pos.y)
+    } else if let Some(target) = target {
+        let visible = target.intersect(screen);
+        let x = visible.x + (visible.w - w) / 2;
+        let y = if target.bottom() + margin + h <= screen.bottom() {
+            target.bottom() + margin
+        } else if target.y - h - margin >= screen.y {
+            target.y - h - margin
+        } else {
+            visible.bottom() - margin - h
+        };
+        (x, y)
+    } else {
+        (screen.x + (screen.w - w) / 2, screen.y + margin)
+    };
+    Rect::new(
+        x.clamp(screen.x, (screen.right() - w).max(screen.x)),
+        y.clamp(screen.y, (screen.bottom() - h).max(screen.y)),
+        w,
+        h,
+    )
+}
+
+pub fn stroke_bounds(points: &[Point], width: u32) -> Rect {
+    let Some(first) = points.first() else {
+        return Rect::default();
+    };
+    let (x0, y0, x1, y1) = points.iter().fold(
+        (first.x, first.y, first.x, first.y),
+        |(x0, y0, x1, y1), p| (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)),
+    );
+    let pad = width.div_ceil(2) as i32 + 2;
+    Rect::new(
+        x0 - pad,
+        y0 - pad,
+        x1 - x0 + 1 + 2 * pad,
+        y1 - y0 + 1 + 2 * pad,
+    )
+}
+
+pub fn parse_color(value: &str) -> Option<Color> {
+    let value = value.trim().trim_start_matches('#');
+    if value.len() != 6 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rgb = u32::from_str_radix(value, 16).ok()?;
+    Some(((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+}
+
+fn blur_brush(frame: &mut Frame, points: &[Point], width: u32, radius: u32) {
+    let Some(first) = points.first() else {
+        return;
+    };
+    let area = frame
+        .bounds()
+        .intersect(stroke_bounds(points, width).inset(-(radius as i32)));
+    if area.w == 0 || area.h == 0 {
+        return;
+    }
+    let mut tile = frame.crop(area);
+    let bounds = tile.bounds();
+    blur(&mut tile, bounds, radius);
+    let Some(mut mask) = tiny_skia::Pixmap::new(area.w as u32, area.h as u32) else {
+        return;
+    };
+    let mut path = PathBuilder::new();
+    let x = (first.x - area.x) as f32;
+    let y = (first.y - area.y) as f32;
+    path.move_to(x, y);
+    path.line_to(x + 0.1, y);
+    for p in &points[1..] {
+        path.line_to((p.x - area.x) as f32, (p.y - area.y) as f32);
+    }
+    let Some(path) = path.finish() else {
+        return;
+    };
+    let mut solid = Paint::default();
+    solid.set_color_rgba8(255, 255, 255, 255);
+    let stroke = Stroke {
+        width: width as f32,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    mask.stroke_path(&path, &solid, &stroke, Transform::identity(), None);
+    for (row, alpha) in mask.data().chunks_exact(area.w as usize * 4).enumerate() {
+        let at = ((area.y + row as i32) * frame.w + area.x) as usize * 4;
+        let offset = row * area.w as usize * 4;
+        for i in (0..alpha.len()).step_by(4) {
+            let weight = u16::from(alpha[i + 3]);
+            if weight == 0 {
+                continue;
+            }
+            for c in 0..3 {
+                let old = u16::from(frame.data[at + i + c]);
+                let new = u16::from(tile.data[offset + i + c]);
+                frame.data[at + i + c] = ((old * (255 - weight) + new * weight + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn blur(frame: &mut Frame, rect: Rect, radius: u32) {
+    let area = frame.bounds().intersect(rect);
+    if area.w == 0 || area.h == 0 {
+        return;
+    }
+    let mut tile = frame.crop(area);
+    let mut buffer = vec![0; tile.data.len()];
+    let width = tile.w as usize;
+    let height = tile.h as usize;
+    let radius = (radius as usize).clamp(1, 60);
+    for _ in 0..2 {
+        blur_axis(&tile.data, &mut buffer, height, width, width * 4, 4, radius);
+        blur_axis(&buffer, &mut tile.data, width, height, 4, width * 4, radius);
+    }
+    for (row, src) in tile.data.chunks_exact(width * 4).enumerate() {
+        let at = ((area.y + row as i32) * frame.w + area.x) as usize * 4;
+        frame.data[at..at + src.len()].copy_from_slice(src);
+    }
+}
+
+fn blur_axis(
+    input: &[u8],
+    output: &mut [u8],
+    lines: usize,
+    len: usize,
+    line_stride: usize,
+    pixel_stride: usize,
+    radius: usize,
+) {
+    let span = 2 * radius + 1;
+    for line in 0..lines {
+        let start = line * line_stride;
+        let mut sum = [0_usize; 3];
+        for i in 0..span {
+            let pixel = start + i.saturating_sub(radius).min(len - 1) * pixel_stride;
+            for c in 0..3 {
+                sum[c] += input[pixel + c] as usize;
+            }
+        }
+        for index in 0..len {
+            let pixel = start + index * pixel_stride;
+            for c in 0..3 {
+                output[pixel + c] = (sum[c] / span) as u8;
+            }
+            output[pixel + 3] = 255;
+            let left = start + index.saturating_sub(radius) * pixel_stride;
+            let right = start + (index + radius + 1).min(len - 1) * pixel_stride;
+            for c in 0..3 {
+                sum[c] = sum[c] + input[right + c] as usize - input[left + c] as usize;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn editor_toolbar_uses_room_below_then_above_then_inside_the_screen() {
+        let screen = Rect::new(-1440, 0, 1440, 900);
+        let size = (630, 94);
+        let selected = Rect::new(-1100, 120, 700, 400);
+        assert_eq!(
+            placed_toolbar(Some(selected), screen, size, 13, None).y,
+            533
+        );
+        let near_bottom = Rect::new(-1100, 450, 700, 440);
+        assert_eq!(
+            placed_toolbar(Some(near_bottom), screen, size, 13, None).y,
+            343
+        );
+        let full = placed_toolbar(Some(screen), screen, size, 13, None);
+        assert_eq!(full, Rect::new(-1035, 793, 630, 94));
+        assert_eq!(
+            placed_toolbar(Some(screen), screen, size, 13, Some(Point::new(100, -100))),
+            Rect::new(-630, 0, 630, 94)
+        );
+    }
+
+    #[test]
+    fn blur_brush_only_changes_pixels_under_the_stroke() {
+        let mut frame = Frame::new(31, 31);
+        let center = (15 * 31 + 15) * 4;
+        let outside = (15 * 31 + 2) * 4;
+        frame.data[center] = 255;
+        frame.data[outside] = 170;
+        paint_mark(
+            &mut frame,
+            &Mark::BlurBrush(vec![Point::new(14, 15), Point::new(17, 15)], 6, 5),
+        );
+        assert!(frame.data[center] < 40);
+        assert_eq!(frame.data[outside], 170);
+        assert!(frame.data.chunks_exact(4).all(|p| p[3] == 255));
+        assert_eq!(parse_color("#AE351E"), Some((174, 53, 30)));
+        assert_eq!(parse_color("#f3"), None);
+    }
+
+    #[test]
+    fn negative_desktop_origin_and_reverse_drag() {
+        let bounds = Rect::new(-1920, -180, 4480, 1620);
+        let selection = Rect::between(Point::new(100, 300), Point::new(-120, 10));
+        assert_eq!(
+            bounds.intersect(selection).offset(-bounds.x, -bounds.y),
+            Rect::new(1800, 190, 220, 290)
+        );
+    }
+    #[test]
+    fn blur_preserves_alpha_and_pixels_outside_its_bounds() {
+        let mut frame = Frame::new(12, 12);
+        frame.data[4 * (5 * 12 + 5)..4 * (5 * 12 + 5) + 4].copy_from_slice(&[240, 240, 240, 255]);
+        let outside = 4 * (5 * 12 + 3);
+        frame.data[outside] = 100;
+        paint_mark(&mut frame, &Mark::Blur(Rect::new(4, 4, 4, 4), 2));
+        assert_eq!(frame.data[outside], 100);
+        assert!(frame.data[4 * (5 * 12 + 5)] < 240);
+        assert!(frame.data.chunks_exact(4).all(|p| p[3] == 255));
+    }
+}

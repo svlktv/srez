@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{3BB7DFB4-6700-42A5-911B-BAFEAC970BB2}" Name="Srez" Language="1033" Version="0.1.2" Manufacturer="Srez" UpgradeCode="{24B0E8AB-2B8C-4538-AA6A-292BBA8FD173}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
+    <Media Id="1" Cabinet="srez.cab" EmbedCab="yes" />
+    <Icon Id="SrezIcon.exe" SourceFile="assets/setup.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="SrezIcon.exe" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="SecureCustomProperties" Value="INSTALLFOLDER;SREZAUTORUN" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsLocal" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Srez">
+            <Component Id="Program" Guid="{252CE745-9C3A-43AD-AF14-D3405E29E793}" Win64="yes">
+              <File Id="AppExe" Source="payload/Srez.exe" KeyPath="yes" />
+              <File Id="VideoExe" Source="payload/ffmpeg.exe" />
+              <File Id="AppReadme" Source="payload/Readme.txt" />
+              <File Id="SourcesZip" Source="payload/Srez-Sources.zip" />
+            </Component>
+            <Component Id="PersonalState" Guid="{153F31F1-216D-4CAB-9D30-DA65118FD1B3}" Win64="yes">
+              <RegistryValue Id="PathReg" Root="HKCU" Key="Software\Srez\Install" Name="Path" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+              <RegistryValue Id="StartupReg" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Srez" Type="string" Value="[SREZRUN]" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartLinkComponent" Guid="{24A99AF8-D4A3-4851-A38E-10ED457B623A}" Win64="yes">
+          <RegistryValue Id="StartLinkReg" Root="HKCU" Key="Software\Srez\Install" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+      <Directory Id="DesktopFolder">
+        <Component Id="DesktopLinkComponent" Guid="{B0AA729B-4CC3-4E5E-B934-F679A82CB46C}" Win64="yes">
+          <RegistryValue Id="DesktopLinkReg" Root="HKCU" Key="Software\Srez\Install" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Core" Title="Srez" Level="1" Absent="disallow">
+      <ComponentRef Id="Program" />
+      <ComponentRef Id="PersonalState" />
+      <ComponentRef Id="StartLinkComponent" />
+    </Feature>
+    <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="2">
+      <ComponentRef Id="DesktopLinkComponent" />
+    </Feature>
+    <CustomAction Id="SetAutorun" Property="SREZRUN" Value="&quot;[#AppExe]&quot;" />
+    <CustomAction Id="SetInstallLocation" Property="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" />
+    <InstallExecuteSequence>
+      <Custom Action="SetAutorun" Before="WriteRegistryValues">SREZAUTORUN = "1" AND NOT Installed</Custom>
+      <Custom Action="SetInstallLocation" Before="RegisterProduct">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

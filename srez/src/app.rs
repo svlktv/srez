@@ -1,0 +1,2344 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+mod pins;
+use self::pins::Pin;
+mod hotkey;
+mod views;
+
+use crate::capture::{self, Color, Frame, Mark, Point, Rect};
+use crate::config::{Config, Hotkey, Mode, Quality};
+use crate::export::{Clip, Format, Profile};
+use crate::native::*;
+use crate::ui::{self, Action, Tool};
+use crate::updates;
+use crate::video::{self, Event, Recording};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const TRAY: u32 = WM_APP + 10;
+const START: u32 = WM_APP + 11;
+const SETTINGS: u32 = WM_APP + 12;
+const REMAP: u32 = WM_APP + 13;
+const INPUT_OK: u32 = WM_APP + 14;
+const INPUT_CANCEL: u32 = WM_APP + 15;
+const PIN_LAST: u32 = WM_APP + 16;
+const EXIT: u32 = WM_APP + 17;
+const MAIN_HOTKEY: i32 = 100;
+const PIN_HOTKEY: i32 = 101;
+
+thread_local! { static STATE:RefCell<Option<App>>=const {RefCell::new(None)}; }
+
+struct Selection {
+    desk: Rect,
+    panel_monitor: Rect,
+    toolbar_position: Option<(Point, Rect)>,
+    toolbar_drag: Option<Point>,
+    pin_target: Option<isize>,
+    scale: f32,
+    shot: Frame,
+    dim: Frame,
+    mode: Mode,
+    target: Rect,
+    anchor: Option<Point>,
+    drag_monitor: Rect,
+    pixels: Option<Frame>,
+    edits: Vec<Mark>,
+    rendered: Option<Frame>,
+    drawing: Option<Mark>,
+    drawing_origin: Point,
+    tool: Tool,
+    color: Color,
+    stroke_width: u32,
+    blur_width: u32,
+    blur: u32,
+    blur_selection: Option<usize>,
+    slider_drag: Option<Action>,
+    fps: u32,
+    mic: bool,
+    sound: bool,
+    hover: Point,
+}
+impl Selection {
+    fn editing(&self) -> bool {
+        self.mode == Mode::Edit && self.pixels.is_some()
+    }
+    fn video_ready(&self) -> bool {
+        self.mode == Mode::Video
+            && self.target.w >= 16
+            && self.target.h >= 16
+            && self.anchor.is_none()
+    }
+    fn set_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.target = Rect::default();
+        self.pixels = None;
+        self.rendered = None;
+        self.edits.clear();
+        self.drawing = None;
+        self.blur_selection = None;
+    }
+    fn render(&mut self) {
+        let Some(mut out) = self.pixels.clone() else {
+            return;
+        };
+        for mark in &self.edits {
+            if let Mark::Text(at, text, color) = mark {
+                text_on(&mut out, *at, text, *color);
+            } else {
+                capture::paint_mark(&mut out, mark);
+            }
+        }
+        self.rendered = Some(out);
+    }
+    fn edit_point(&self, p: Point) -> Point {
+        let pixels = self
+            .pixels
+            .as_ref()
+            .map(Frame::bounds)
+            .unwrap_or(self.target);
+        Point::new(
+            (((p.x - self.target.x) as f64 * f64::from(pixels.w) / f64::from(self.target.w.max(1)))
+                .round() as i32)
+                .clamp(0, pixels.w.max(1) - 1),
+            (((p.y - self.target.y) as f64 * f64::from(pixels.h) / f64::from(self.target.h.max(1)))
+                .round() as i32)
+                .clamp(0, pixels.h.max(1) - 1),
+        )
+    }
+
+    fn image_scale(&self) -> (f32, f32) {
+        self.pixels.as_ref().map_or((1., 1.), |pixels| {
+            (
+                self.target.w as f32 / pixels.w.max(1) as f32,
+                self.target.h as f32 / pixels.h.max(1) as f32,
+            )
+        })
+    }
+
+    fn project_point(&self, p: Point) -> Point {
+        let (sx, sy) = self.image_scale();
+        Point::new(
+            self.target.x + (p.x as f32 * sx).round() as i32,
+            self.target.y + (p.y as f32 * sy).round() as i32,
+        )
+    }
+
+    fn project_rect(&self, r: Rect) -> Rect {
+        Rect::between(
+            self.project_point(Point::new(r.x, r.y)),
+            self.project_point(Point::new(r.right(), r.bottom())),
+        )
+    }
+
+    fn brush_size(&self) -> u32 {
+        if self.tool == Tool::BlurBrush {
+            self.blur_width
+        } else {
+            self.stroke_width
+        }
+    }
+}
+enum InputKind {
+    Text(Point),
+    Folder,
+    Color,
+}
+struct Input {
+    kind: InputKind,
+    hwnd: HWND,
+    edit: HWND,
+    scale: f32,
+    font: HFONT,
+}
+struct Preview {
+    record: Recording,
+    format: Format,
+    quality: Quality,
+    clip: Clip,
+    busy: bool,
+    poster: Option<Frame>,
+    poster_pending: bool,
+    number: u64,
+    trim_drag: Option<bool>,
+    requested: Option<(f64, Instant)>,
+    status: String,
+}
+impl Preview {
+    fn profile(&self) -> Profile {
+        Profile::new(
+            self.format,
+            self.quality,
+            self.record.w,
+            self.record.h,
+            self.record.fps,
+        )
+    }
+}
+struct Rec {
+    stop: Arc<AtomicBool>,
+    started: Option<Instant>,
+    stopping: bool,
+}
+struct App {
+    service: HWND,
+    overlay: HWND,
+    settings: HWND,
+    recorder: HWND,
+    preview_win: HWND,
+    icon: HICON,
+    update_icon: HICON,
+    update: updates::State,
+    update_tx: Sender<updates::Event>,
+    update_rx: Receiver<updates::Event>,
+    announced_update: Option<String>,
+    manual_update_check: bool,
+    taskbar_message: u32,
+    config: Config,
+    config_path: PathBuf,
+    cache: PathBuf,
+    capture_hotkey: Option<Hotkey>,
+    pin_hotkey: Option<Hotkey>,
+    listen: Option<bool>,
+    hook_ok: bool,
+    settings_status: String,
+    selection: Option<Selection>,
+    input: Option<Input>,
+    record: Option<Rec>,
+    preview: Option<Preview>,
+    pins: HashMap<isize, Pin>,
+    last: Option<Rc<Frame>>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    hover: Point,
+    settings_scale: f32,
+    bar_scale: f32,
+    preview_scale: f32,
+    generation: u64,
+    exiting: bool,
+}
+
+pub fn run() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let lock = CreateMutexW(null(), 0, wide("Local\\Srez.Desktop.0").as_ptr());
+        if !lock.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let previous = FindWindowW(wide("SrezWindow").as_ptr(), wide("SrezService").as_ptr());
+            if !previous.is_null() {
+                PostMessageW(previous, SETTINGS, 0, 0);
+            }
+            CloseHandle(lock);
+            return;
+        }
+        if !register_class() {
+            message(null_mut(), "Не удалось создать класс окна Windows.");
+            if !lock.is_null() {
+                CloseHandle(lock);
+            }
+            return;
+        }
+        let hidden = Rect::new(0, 0, 2, 2);
+        let service = make("SrezService", WS_EX_TOOLWINDOW, hidden);
+        if service.is_null() {
+            message(null_mut(), "Не удалось запустить «Срез».");
+            if !lock.is_null() {
+                CloseHandle(lock);
+            }
+            return;
+        }
+        let config_path = Config::path();
+        let cache = config_path.with_file_name("MediaCache");
+        let _ = std::fs::create_dir_all(&cache);
+        expire_cache(cache.clone());
+        let fresh = !config_path.exists();
+        let mut config = Config::load(&config_path);
+        config.autorun = startup_registered();
+        if fresh {
+            let _ = config.save(&config_path);
+        }
+        let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let error_path = config_path.with_file_name("update-error.txt");
+        let update_error = std::fs::read_to_string(&error_path).unwrap_or_default();
+        let _ = std::fs::remove_file(error_path);
+        let mut app = App {
+            service,
+            overlay: make("Срез · Захват", WS_EX_TOOLWINDOW | WS_EX_TOPMOST, hidden),
+            settings: make("Срез · Настройки", 0, hidden),
+            recorder: make(
+                "Срез · Запись",
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                hidden,
+            ),
+            preview_win: make("Срез · Видео", 0, hidden),
+            icon: make_icon(1),
+            update_icon: make_icon(2),
+            update: updates::State::Idle,
+            update_tx,
+            update_rx,
+            announced_update: None,
+            manual_update_check: false,
+            taskbar_message: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            config,
+            config_path,
+            cache,
+            capture_hotkey: None,
+            pin_hotkey: None,
+            listen: None,
+            hook_ok: hotkey::start(service),
+            settings_status: update_error,
+            selection: None,
+            input: None,
+            record: None,
+            preview: None,
+            pins: HashMap::new(),
+            last: None,
+            tx,
+            rx,
+            hover: Point::new(-1, -1),
+            settings_scale: 1.0,
+            bar_scale: 1.0,
+            preview_scale: 1.0,
+            generation: 0,
+            exiting: false,
+        };
+        if let Err(err) = app.register_primary(app.config.capture_binding()) {
+            app.settings_status =
+                format!("{err} Резервное сочетание — {}.", Hotkey::FALLBACK.label());
+            let _ = app.register_primary(Hotkey::FALLBACK);
+        }
+        if let Err(err) = app.register_pin(app.config.pin) {
+            app.settings_status = err;
+        }
+        app.sync_snipping_hook();
+        app.tray(NIM_ADD);
+        app.tray(NIM_SETVERSION);
+        app.check_update(false);
+        SetTimer(service, 2, 6 * 60 * 60 * 1000, None);
+        STATE.with(|slot| *slot.borrow_mut() = Some(app));
+        if fresh || std::env::args_os().any(|arg| arg == "--settings") {
+            PostMessageW(service, SETTINGS, 0, 0);
+        }
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let input = STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .and_then(|a| a.input.as_ref().map(|i| i.edit))
+            });
+            if input == Some(msg.hwnd)
+                && msg.message == WM_KEYDOWN
+                && [VK_RETURN, VK_ESCAPE].contains(&(msg.wParam as u16))
+            {
+                PostMessageW(
+                    service,
+                    if msg.wParam == VK_RETURN as usize {
+                        INPUT_OK
+                    } else {
+                        INPUT_CANCEL
+                    },
+                    0,
+                    0,
+                );
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        STATE.with(|s| {
+            s.borrow_mut().take();
+        });
+        if !lock.is_null() {
+            CloseHandle(lock);
+        }
+    }
+}
+
+unsafe fn register_class() -> bool {
+    let class = wide("SrezWindow");
+    let instance = GetModuleHandleW(null());
+    let mut icon = LoadIconW(instance, std::ptr::without_provenance::<u16>(1));
+    if icon.is_null() {
+        icon = LoadIconW(null_mut(), IDI_APPLICATION);
+    }
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: instance,
+        hIcon: icon,
+        hIconSm: icon,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: class.as_ptr(),
+        ..zeroed()
+    };
+    RegisterClassExW(&wc) != 0
+}
+unsafe fn make(title: &str, ex: u32, r: Rect) -> HWND {
+    CreateWindowExW(
+        ex,
+        wide("SrezWindow").as_ptr(),
+        wide(title).as_ptr(),
+        WS_POPUP | WS_CLIPCHILDREN,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    )
+}
+unsafe fn make_icon(resource: usize) -> HICON {
+    let image = LoadImageW(
+        GetModuleHandleW(null()),
+        std::ptr::without_provenance::<u16>(resource),
+        IMAGE_ICON,
+        32,
+        32,
+        0,
+    );
+    if image.is_null() {
+        CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION))
+    } else {
+        image.cast()
+    }
+}
+
+fn startup_registered() -> bool {
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = wide("Srez");
+    let mut bytes = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut bytes,
+        )
+    };
+    status == ERROR_SUCCESS && bytes > 2
+}
+
+fn expire_cache(dir: PathBuf) {
+    std::thread::spawn(move || {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let expired = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| SystemTime::now().duration_since(time).ok())
+                .is_some_and(|age| age > Duration::from_secs(7 * 86400));
+            if expired
+                && path
+                    .file_name()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.starts_with("Srez-"))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    });
+}
+fn fitting_scale(dpi: f32, work: Rect, w: i32, h: i32) -> f32 {
+    dpi.min((work.w - 18).max(1) as f32 / w as f32)
+        .min((work.h - 18).max(1) as f32 / h as f32)
+}
+fn client(hwnd: HWND) -> Rect {
+    let mut r: RECT = unsafe { zeroed() };
+    unsafe {
+        GetClientRect(hwnd, &mut r);
+    }
+    rect(r)
+}
+fn invalidate(hwnd: HWND) {
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+fn place(hwnd: HWND, r: Rect, top: bool) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            if top { HWND_TOPMOST } else { HWND_TOP },
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+fn hide(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+fn foreground(hwnd: HWND) {
+    unsafe {
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    let result = STATE.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return None;
+        };
+        state.as_mut()?.event(hwnd, msg, w, l)
+    });
+    result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l))
+}
+
+impl App {
+    fn event(&mut self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        if hwnd == self.service {
+            match msg {
+                START => self.show_capture(),
+                SETTINGS => self.show_settings(),
+                PIN_LAST => self.pin_last(),
+                EXIT => self.exit(),
+                INPUT_OK => self.close_input(true),
+                INPUT_CANCEL => self.close_input(false),
+                WM_TIMER if w == 2 => self.check_update(false),
+                WM_TIMER => self.tick(),
+                REMAP => self.accept_remap(Hotkey {
+                    mods: (w >> 8) as u8,
+                    key: w as u8,
+                }),
+                WM_HOTKEY if self.listen.is_some() => {}
+                WM_HOTKEY if w == MAIN_HOTKEY as usize => self.show_capture(),
+                WM_HOTKEY if w == PIN_HOTKEY as usize => self.pin_last(),
+                TRAY => self.tray_event((l as u32) & 0xffff),
+                m if m == self.taskbar_message => {
+                    self.tray(NIM_ADD);
+                    self.tray(NIM_SETVERSION);
+                }
+                _ => return None,
+            }
+            return Some(0);
+        }
+
+        match msg {
+            WM_PAINT => {
+                self.draw(hwnd);
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.press(hwnd, point_from(l));
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                self.release(hwnd, point_from(l));
+                Some(0)
+            }
+            WM_MOUSEMOVE => {
+                let pt = point_from(l);
+                self.motion(hwnd, pt);
+                if hwnd == self.overlay {
+                    self.overlay_cursor(pt);
+                }
+                Some(0)
+            }
+            WM_SETCURSOR if hwnd == self.overlay && (l as u16) == HTCLIENT as u16 => {
+                let mut pt: POINT = unsafe { zeroed() };
+                let p = cursor();
+                pt.x = p.x;
+                pt.y = p.y;
+                unsafe {
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                self.overlay_cursor(Point::new(pt.x, pt.y));
+                Some(1)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN if self.key(hwnd, w as u16) => Some(0),
+            WM_NCHITTEST
+                if hwnd == self.settings
+                    || hwnd == self.preview_win
+                    || self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) =>
+            {
+                let mut p: POINT = unsafe { zeroed() };
+                let global = point_from(l);
+                p.x = global.x;
+                p.y = global.y;
+                unsafe {
+                    ScreenToClient(hwnd, &mut p);
+                }
+                let s = if hwnd == self.settings {
+                    self.settings_scale
+                } else if hwnd == self.preview_win {
+                    self.preview_scale
+                } else {
+                    self.input.as_ref().map_or(1.0, |i| i.scale)
+                };
+                let area = client(hwnd);
+                let top = if hwnd == self.settings { 95 } else { 57 };
+                let close = if hwnd == self.settings { 54 } else { 50 };
+                if p.y >= 0
+                    && p.y < ui::scale(s, top)
+                    && p.x >= 0
+                    && p.x < area.w - ui::scale(s, close)
+                {
+                    Some(HTCAPTION as isize)
+                } else {
+                    None
+                }
+            }
+            WM_CLOSE => {
+                if hwnd == self.overlay {
+                    self.close_capture();
+                } else if hwnd == self.recorder {
+                    self.stop_recording();
+                } else if hwnd == self.settings {
+                    self.cancel_remap();
+                    hide(hwnd);
+                } else if self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) {
+                    self.close_input(false);
+                } else if self.pins.remove(&(hwnd as isize)).is_some() {
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
+                } else {
+                    hide(hwnd);
+                }
+                Some(0)
+            }
+            WM_MOUSEWHEEL if self.pins.contains_key(&(hwnd as isize)) => {
+                let global = point_from(l);
+                let r = window_area(hwnd);
+                self.pin_zoom(
+                    hwnd,
+                    ((w >> 16) as i16) > 0,
+                    Some(Point::new(global.x - r.x, global.y - r.y)),
+                );
+                Some(0)
+            }
+            WM_RBUTTONUP if self.pins.contains_key(&(hwnd as isize)) => {
+                self.copy_pin(hwnd);
+                Some(0)
+            }
+            WM_CAPTURECHANGED if hwnd == self.overlay => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.drawing = None;
+                    sel.anchor = None;
+                    sel.slider_drag = None;
+                    sel.toolbar_drag = None;
+                    invalidate(hwnd);
+                }
+                Some(0)
+            }
+            WM_CAPTURECHANGED if self.pins.contains_key(&(hwnd as isize)) => {
+                if let Some(pin) = self.pins.get_mut(&(hwnd as isize)) {
+                    pin.drag = None;
+                }
+                Some(0)
+            }
+            WM_DISPLAYCHANGE if hwnd == self.overlay && self.selection.is_some() => {
+                self.close_capture();
+                Some(0)
+            }
+            WM_QUERYENDSESSION => {
+                self.stop_recording();
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
+    fn register_primary(&mut self, key: Hotkey) -> Result<(), String> {
+        if !key.allowed() {
+            return Err("Выбери сочетание с буквой, цифрой или функциональной клавишей.".into());
+        }
+        if key == Hotkey::CAPTURE && !self.config.take_snipping_shortcut {
+            return Err("Сочетание Win + Shift + S сейчас у штатных «Ножниц».".into());
+        }
+        if self.pin_hotkey == Some(key) {
+            return Err("Это сочетание уже закреплено за другим действием.".into());
+        }
+        if self.capture_hotkey == Some(key) {
+            return Ok(());
+        }
+        let old = self.capture_hotkey.take();
+        self.unregister_primary(old);
+        let register = |this: &Self, key: Hotkey| -> bool {
+            if key == Hotkey::CAPTURE {
+                this.hook_ok && this.config.take_snipping_shortcut
+            } else {
+                unsafe {
+                    RegisterHotKey(
+                        this.service,
+                        MAIN_HOTKEY,
+                        u32::from(key.mods) | MOD_NOREPEAT,
+                        u32::from(key.key),
+                    ) != 0
+                }
+            }
+        };
+        if register(self, key) {
+            self.capture_hotkey = Some(key);
+            Ok(())
+        } else {
+            if let Some(old) = old.filter(|old| register(self, *old)) {
+                self.capture_hotkey = Some(old);
+            }
+            Err(format!("Сочетание {} занято или недоступно.", key.label()))
+        }
+    }
+
+    fn unregister_primary(&self, old: Option<Hotkey>) {
+        if old.is_some() && old != Some(Hotkey::CAPTURE) {
+            unsafe {
+                UnregisterHotKey(self.service, MAIN_HOTKEY);
+            }
+        }
+    }
+    fn register_pin(&mut self, key: Option<Hotkey>) -> Result<(), String> {
+        if let Some(key) = key {
+            if !key.allowed() || key == Hotkey::CAPTURE || Some(key) == self.capture_hotkey {
+                return Err("Выбери другое сочетание для закрепления.".into());
+            }
+        }
+        if key == self.pin_hotkey {
+            return Ok(());
+        }
+        let old = self.pin_hotkey.take();
+        unsafe {
+            UnregisterHotKey(self.service, PIN_HOTKEY);
+        }
+        let register = |key: Hotkey| unsafe {
+            RegisterHotKey(
+                self.service,
+                PIN_HOTKEY,
+                u32::from(key.mods) | MOD_NOREPEAT,
+                u32::from(key.key),
+            ) != 0
+        };
+        if let Some(key) = key.filter(|k| !register(*k)) {
+            self.pin_hotkey = old.filter(|key| register(*key));
+            return Err(format!("Сочетание {} занято или недоступно.", key.label()));
+        }
+        self.pin_hotkey = key;
+        Ok(())
+    }
+    fn accept_remap(&mut self, key: Hotkey) {
+        let Some(pin) = self.listen.take() else {
+            return;
+        };
+        hotkey::listen(false);
+        let result = if pin {
+            self.register_pin(Some(key))
+        } else {
+            self.register_primary(key)
+        };
+        self.settings_status = match result {
+            Err(err) => err,
+            Ok(()) => {
+                if pin {
+                    self.config.pin = Some(key);
+                } else {
+                    self.config.capture = key;
+                }
+                self.persist();
+                "Сочетание сохранено".into()
+            }
+        };
+        invalidate(self.settings);
+    }
+    fn cancel_remap(&mut self) {
+        if self.listen.take().is_some() {
+            hotkey::listen(false);
+            self.settings_status.clear();
+        }
+    }
+    fn tray(&self, command: u32) {
+        unsafe {
+            let mut tray: NOTIFYICONDATAW = zeroed();
+            tray.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            tray.hWnd = self.service;
+            tray.uID = 1;
+            tray.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON | NIF_SHOWTIP;
+            tray.uCallbackMessage = TRAY;
+            tray.hIcon = if self.update.release().is_some() {
+                self.update_icon
+            } else {
+                self.icon
+            };
+            tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            set_u16(
+                &mut tray.szTip,
+                &format!(
+                    "Срез · {}{}",
+                    self.capture_hotkey
+                        .map_or_else(|| "Захват из меню".into(), Hotkey::label),
+                    self.update
+                        .release()
+                        .map_or_else(String::new, |r| format!(" · обновление {}", r.version))
+                ),
+            );
+            Shell_NotifyIconW(command, &tray);
+        }
+    }
+    fn notice(&self, text: &str) {
+        unsafe {
+            let mut tray: NOTIFYICONDATAW = zeroed();
+            tray.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            tray.hWnd = self.service;
+            tray.uID = 1;
+            tray.uFlags = NIF_INFO;
+            set_u16(&mut tray.szInfoTitle, "Срез");
+            set_u16(&mut tray.szInfo, text);
+            tray.dwInfoFlags = NIIF_INFO;
+            Shell_NotifyIconW(NIM_MODIFY, &tray);
+        }
+    }
+    fn tray_event(&mut self, msg: u32) {
+        match msg {
+            WM_CONTEXTMENU | WM_RBUTTONUP => unsafe {
+                let menu = CreatePopupMenu();
+                if menu.is_null() {
+                    return;
+                }
+                if let Some(release) = self.update.release() {
+                    let caption = format!("Обновить Срез до {}", release.version);
+                    AppendMenuW(
+                        menu,
+                        if self.update.busy() {
+                            MF_STRING | MF_GRAYED
+                        } else {
+                            MF_STRING
+                        },
+                        6,
+                        wide(caption).as_ptr(),
+                    );
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+                let actions = [
+                    ("Выделить область", 1),
+                    ("Настройки", 2),
+                    ("Последняя запись", 3),
+                    ("Закрепить последний снимок", 4),
+                    ("Выход", 5),
+                ];
+                for (title, id) in actions {
+                    let available = match id {
+                        3 => self.preview.is_some(),
+                        4 => self.last.is_some(),
+                        _ => true,
+                    };
+                    AppendMenuW(
+                        menu,
+                        if available {
+                            MF_STRING
+                        } else {
+                            MF_STRING | MF_GRAYED
+                        },
+                        id,
+                        wide(title).as_ptr(),
+                    );
+                }
+                SetForegroundWindow(self.service);
+                let p = cursor();
+                let action = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    p.x,
+                    p.y,
+                    0,
+                    self.service,
+                    null(),
+                );
+                DestroyMenu(menu);
+                match action {
+                    1 => self.show_capture(),
+                    2 => self.show_settings(),
+                    3 => self.show_preview(),
+                    4 => self.pin_last(),
+                    5 => self.exit(),
+                    6 => self.manual_update(),
+                    _ => {}
+                }
+            },
+            WM_LBUTTONDBLCLK | 1025 => self.show_settings(),
+            _ => {}
+        }
+    }
+
+    fn show_settings(&mut self) {
+        let (monitor, _, work) = monitor(cursor());
+        use crate::settings::{HEIGHT, WIDTH};
+        self.settings_scale = fitting_scale(monitor_scale(monitor), work, WIDTH, HEIGHT);
+        let s = |x| ui::scale(self.settings_scale, x);
+        let r = center(work, s(WIDTH), s(HEIGHT));
+        self.hover = Point::new(-1, -1);
+        unsafe {
+            let corners = CreateRoundRectRgn(0, 0, r.w + 1, r.h + 1, s(16), s(16));
+            if SetWindowRgn(self.settings, corners, 1) == 0 {
+                DeleteObject(corners);
+            }
+        }
+        place(self.settings, r, false);
+        foreground(self.settings);
+    }
+
+    fn show_capture(&mut self) {
+        if self.record.is_some() {
+            self.stop_recording();
+            return;
+        }
+        if self.selection.is_some() {
+            self.close_capture();
+            return;
+        }
+        self.cancel_remap();
+        let desk = desktop();
+        let p = cursor();
+        let (handle, screen, _) = monitor(p);
+        let Some(shot) = grab(desk) else {
+            self.notice("Не удалось получить снимок экрана.");
+            return;
+        };
+        let scale = monitor_scale(handle).min(screen.w as f32 / 608.0);
+        let dim = shot.darken();
+        let mode = self.config.startup_mode();
+        self.selection = Some(Selection {
+            desk,
+            panel_monitor: screen.offset(-desk.x, -desk.y),
+            toolbar_position: None,
+            toolbar_drag: None,
+            pin_target: None,
+            scale,
+            shot,
+            dim,
+            mode,
+            target: Rect::default(),
+            anchor: None,
+            drag_monitor: Rect::default(),
+            pixels: None,
+            edits: Vec::new(),
+            rendered: None,
+            drawing: None,
+            drawing_origin: Point::default(),
+            tool: Tool::Pen,
+            color: self.config.mark_color,
+            stroke_width: self.config.stroke_width,
+            blur_width: self.config.blur_width,
+            blur: self.config.blur_strength,
+            blur_selection: None,
+            slider_drag: None,
+            fps: self.config.fps,
+            mic: self.config.mic,
+            sound: self.config.sound,
+            hover: p.offset_for(desk),
+        });
+        self.overlay_style(mode);
+        place(self.overlay, desk, true);
+        foreground(self.overlay);
+        self.overlay_cursor(p.offset_for(desk));
+    }
+
+    fn overlay_style(&self, mode: Mode) {
+        unsafe {
+            let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            let extended = base
+                | if mode == Mode::Video {
+                    WS_EX_LAYERED
+                } else {
+                    0
+                };
+            let current = GetWindowLongPtrW(self.overlay, GWL_EXSTYLE) as u32;
+            if current != extended {
+                SetWindowLongPtrW(self.overlay, GWL_EXSTYLE, extended as isize);
+                if mode == Mode::Video {
+                    SetLayeredWindowAttributes(
+                        self.overlay,
+                        color((1, 2, 3)),
+                        160,
+                        LWA_ALPHA | LWA_COLORKEY,
+                    );
+                }
+            }
+        }
+    }
+    fn overlay_cursor(&self, p: Point) {
+        let Some(selection) = self.selection.as_ref() else {
+            return;
+        };
+        let (panel, buttons) = self.overlay_layout(selection);
+        let icon = if selection.toolbar_drag.is_some()
+            || (selection.drawing.is_none() && ui::hit(&buttons, p) == Some(Action::MovePanel))
+        {
+            IDC_SIZEALL
+        } else if selection.drawing.is_none() && panel.contains(p) {
+            IDC_ARROW
+        } else {
+            IDC_CROSS
+        };
+        unsafe {
+            SetCursor(LoadCursorW(null_mut(), icon));
+        }
+    }
+
+    fn close_capture(&mut self) {
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|i| matches!(i.kind, InputKind::Text(_) | InputKind::Color))
+        {
+            self.close_input(false);
+        }
+        let edited_pin = self.selection.take().and_then(|sel| sel.pin_target);
+        unsafe {
+            ReleaseCapture();
+        }
+        hide(self.overlay);
+        if let Some(id) = edited_pin.filter(|id| self.pins.contains_key(id)) {
+            let window = id as HWND;
+            place(window, window_area(window), true);
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if let Some(selection) = self.selection.as_mut() {
+            selection.set_mode(mode);
+        }
+        self.config.last_mode = mode;
+        self.persist();
+        self.overlay_style(mode);
+        invalidate(self.overlay);
+    }
+
+    fn persist(&mut self) {
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.notice(&format!("Не удалось сохранить настройки. {e}"));
+        }
+        self.tray(NIM_MODIFY);
+    }
+}
+trait LocalPoint {
+    fn offset_for(self, r: Rect) -> Point;
+}
+impl LocalPoint for Point {
+    fn offset_for(self, r: Rect) -> Point {
+        Point::new(self.x - r.x, self.y - r.y)
+    }
+}
+fn set_u16<const N: usize>(dst: &mut [u16; N], s: &str) {
+    for (out, ch) in dst[..N - 1].iter_mut().zip(s.encode_utf16()) {
+        *out = ch;
+    }
+}
+
+impl App {
+    fn press(&mut self, hwnd: HWND, p: Point) {
+        if hwnd == self.overlay {
+            let Some(selection) = self.selection.as_ref() else {
+                return;
+            };
+            let (panel, buttons) = self.overlay_layout(selection);
+            if let Some(action) = ui::hit(&buttons, p) {
+                if action == Action::MovePanel {
+                    let selection = self.selection.as_mut().unwrap();
+                    selection.toolbar_drag = Some(Point::new(p.x - panel.x, p.y - panel.y));
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                } else {
+                    self.act(action, p);
+                }
+                return;
+            }
+            if panel.contains(p) {
+                return;
+            }
+            let selection = self.selection.as_mut().unwrap();
+            if selection.editing() {
+                if !selection.target.contains(p) {
+                    return;
+                }
+                let local = selection.edit_point(p);
+                if selection.tool == Tool::Text {
+                    self.open_input(InputKind::Text(local));
+                    invalidate(hwnd);
+                    return;
+                }
+                if selection.tool == Tool::Blur {
+                    selection.blur_selection = selection.edits.iter().rposition(
+                        |mark| matches!(mark,Mark::Blur(rect,_) if rect.contains(local)),
+                    );
+                    if let Some(Mark::Blur(_, radius)) = selection
+                        .blur_selection
+                        .and_then(|idx| selection.edits.get(idx))
+                    {
+                        selection.blur = *radius;
+                        invalidate(hwnd);
+                        return;
+                    }
+                }
+                selection.drawing_origin = local;
+                let color = selection.color;
+                let area = Rect::new(local.x, local.y, 0, 0);
+                selection.drawing = Some(match selection.tool {
+                    Tool::Pen => Mark::Pen(vec![local], color, selection.stroke_width),
+                    Tool::Arrow => Mark::Arrow(local, local, color, selection.stroke_width),
+                    Tool::Box => Mark::Box(area, color, selection.stroke_width),
+                    Tool::Blur => Mark::Blur(area, selection.blur),
+                    Tool::BlurBrush => {
+                        Mark::BlurBrush(vec![local], selection.blur_width, selection.blur)
+                    }
+                    Tool::Mask => Mark::Mask(area),
+                    Tool::Text => return,
+                });
+            } else {
+                selection.anchor = Some(p);
+                selection.target = Rect::new(p.x, p.y, 0, 0);
+                let (_, screen, _) =
+                    monitor(Point::new(p.x + selection.desk.x, p.y + selection.desk.y));
+                selection.drag_monitor = screen.offset(-selection.desk.x, -selection.desk.y);
+            }
+            unsafe {
+                SetCapture(hwnd);
+            }
+            invalidate(hwnd);
+        } else if hwnd == self.settings {
+            use crate::settings::Control;
+            if let Some(control) = self.settings_action(p, client(hwnd)) {
+                if control == Control::Close {
+                    self.cancel_remap();
+                    hide(self.settings);
+                    return;
+                }
+                let action = match control {
+                    Control::Close => unreachable!(),
+                    Control::Capture => Action::Hotkey(false),
+                    Control::Pin => Action::Hotkey(true),
+                    Control::Mode => Action::Mode,
+                    Control::Remember => Action::Remember,
+                    Control::Folder => Action::Folder,
+                    Control::Fps => Action::Fps,
+                    Control::Mic => Action::Mic,
+                    Control::Sound => Action::Sound,
+                    Control::Cursor => Action::Cursor,
+                    Control::Autorun => Action::Autorun,
+                    Control::Snipping => Action::NativeSnipping,
+                    Control::Update => Action::Update,
+                };
+                self.act(action, p);
+            }
+        } else if hwnd == self.recorder {
+            if let Some(action) = ui::hit(&self.record_layout(), p) {
+                self.act(action, p);
+            }
+        } else if hwnd == self.preview_win {
+            let (buttons, bar) = self.preview_layout();
+            if let Some(action) = ui::hit(&buttons, p) {
+                self.act(action, p);
+            } else if bar.contains(p) {
+                if let Some(preview) = self.preview.as_mut().filter(|v| !v.busy) {
+                    let t = timeline_at(bar, p) * preview.record.elapsed;
+                    preview.trim_drag =
+                        Some((preview.clip.to - t).abs() < (preview.clip.from - t).abs());
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    self.trim(p);
+                }
+            }
+        } else if self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) {
+            if let Some(action) = ui::hit(&self.input_layout(), p) {
+                self.act(action, p);
+            }
+        } else if self.pins.contains_key(&(hwnd as isize)) {
+            self.pin_press(hwnd, p);
+        }
+    }
+
+    fn motion(&mut self, hwnd: HWND, p: Point) {
+        if self.pins.contains_key(&(hwnd as isize)) {
+            self.pin_motion(hwnd, p);
+            return;
+        }
+        if hwnd == self.overlay {
+            let Some(sel) = self.selection.as_ref() else {
+                return;
+            };
+            let (panel, _, sf) = self.overlay_position(sel);
+            let slider = sel.slider_drag.and_then(|action| {
+                Self::editor_slider(sel.tool, panel, sf, action).map(|rect| (action, rect))
+            });
+            let sel = self.selection.as_mut().unwrap();
+            let was = sel.hover;
+            let old = sel.target;
+            sel.hover = p;
+            if let Some(offset) = sel.toolbar_drag {
+                let (_, screen, _) = monitor(Point::new(p.x + sel.desk.x, p.y + sel.desk.y));
+                sel.toolbar_position = Some((
+                    Point::new(p.x - offset.x, p.y - offset.y),
+                    screen.offset(-sel.desk.x, -sel.desk.y),
+                ));
+                let new = self.overlay_position(self.selection.as_ref().unwrap()).0;
+                invalidate_area(hwnd, cover(panel, new).inset(-ui::scale(sf, 39)));
+                return;
+            }
+            if let Some((action, track)) = slider {
+                set_edit_param(sel, action, track, p);
+                invalidate(hwnd);
+                return;
+            }
+            if let Some(anchor) = sel.anchor {
+                let viewport = if sel.mode == Mode::Video {
+                    sel.drag_monitor
+                } else {
+                    sel.shot.bounds()
+                };
+                sel.target = Rect::between(anchor, p).intersect(viewport);
+                let damaged = cover(old, sel.target).inset(-ui::scale(sel.scale, 35));
+                unsafe {
+                    InvalidateRect(hwnd, &win_rect(damaged), 0);
+                }
+                invalidate_area(hwnd, panel);
+            } else {
+                let local = sel.pixels.as_ref().map(|_| sel.edit_point(p));
+                if let (Some(mark), Some(point)) = (sel.drawing.as_mut(), local) {
+                    let before = mark_bounds(mark);
+                    match mark {
+                        Mark::Pen(points, _, _) | Mark::BlurBrush(points, _, _) => {
+                            if points.last() != Some(&point) {
+                                points.push(point);
+                            }
+                        }
+                        Mark::Arrow(_, end, _, _) => *end = point,
+                        Mark::Box(area, _, _) | Mark::Blur(area, _) | Mark::Mask(area) => {
+                            *area = Rect::between(sel.drawing_origin, point)
+                        }
+                        Mark::Text(..) => {}
+                    }
+                    let after = mark_bounds(mark);
+                    invalidate_area(hwnd, sel.project_rect(cover(before, after)).inset(-20));
+                }
+                if panel.contains(was) || panel.contains(p) {
+                    invalidate_area(hwnd, panel.inset(-ui::scale(sf, 39)));
+                }
+            }
+        } else {
+            let old = self.hover;
+            self.hover = p;
+            if hwnd == self.preview_win
+                && self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.trim_drag.is_some())
+            {
+                self.trim(p);
+            } else if old != p {
+                invalidate(hwnd);
+            }
+        }
+    }
+
+    fn release(&mut self, hwnd: HWND, p: Point) {
+        if let Some(pin) = self.pins.get_mut(&(hwnd as isize)) {
+            if pin.drag.take().is_some() {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            return;
+        }
+        if hwnd == self.preview_win {
+            if let Some(preview) = self.preview.as_mut().filter(|v| v.trim_drag.is_some()) {
+                preview.trim_drag = None;
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            return;
+        }
+        if hwnd != self.overlay {
+            return;
+        }
+        let Some(sel) = self.selection.as_ref() else {
+            return;
+        };
+        if sel.anchor.is_some()
+            || sel.drawing.is_some()
+            || sel.slider_drag.is_some()
+            || sel.toolbar_drag.is_some()
+        {
+            self.motion(hwnd, p);
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        let sel = self.selection.as_mut().unwrap();
+        if sel.toolbar_drag.take().is_some() {
+            invalidate(hwnd);
+            return;
+        }
+        if sel.slider_drag.take().is_some() {
+            self.config.stroke_width = sel.stroke_width;
+            self.config.blur_width = sel.blur_width;
+            self.config.blur_strength = sel.blur;
+            self.persist();
+            return;
+        }
+        if let Some(mark) = sel.drawing.take() {
+            if let Mark::Blur(area, _) | Mark::Mask(area) | Mark::Box(area, _, _) = &mark {
+                if area.w < 2 || area.h < 2 {
+                    invalidate(hwnd);
+                    return;
+                }
+            }
+            sel.edits.push(mark);
+            if sel.tool == Tool::Blur {
+                sel.blur_selection = Some(sel.edits.len() - 1);
+            }
+            sel.render();
+            invalidate(hwnd);
+            return;
+        }
+        if sel.anchor.take().is_none() {
+            return;
+        }
+        if sel.target.w < 2 || sel.target.h < 2 {
+            sel.target = Rect::default();
+            invalidate(hwnd);
+            return;
+        }
+        match sel.mode {
+            Mode::Shot => {
+                let frame = sel.shot.crop(sel.target);
+                self.finish_image(frame);
+            }
+            Mode::Edit => {
+                sel.toolbar_position = None;
+                sel.pixels = Some(sel.shot.crop(sel.target));
+                sel.render();
+                invalidate(hwnd);
+            }
+            Mode::Video => invalidate(hwnd),
+        }
+    }
+
+    fn act(&mut self, action: Action, p: Point) {
+        match action {
+            Action::Shot => self.set_mode(Mode::Shot),
+            Action::Edit => self.set_mode(Mode::Edit),
+            Action::Video => self.set_mode(Mode::Video),
+            Action::Close => {
+                if self.selection.is_some() {
+                    self.close_capture();
+                } else {
+                    let p = cursor();
+                    if self.preview.is_some() && window_area(self.preview_win).contains(p) {
+                        hide(self.preview_win);
+                    } else {
+                        self.cancel_remap();
+                        hide(self.settings);
+                    }
+                }
+            }
+            Action::Tool(tool) => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.tool = tool;
+                    if tool != Tool::Blur {
+                        sel.blur_selection = None;
+                    }
+                    invalidate(self.overlay);
+                }
+            }
+            Action::Color(index) => {
+                if let Some(sel) = self.selection.as_mut() {
+                    let color = capture::COLORS[index];
+                    sel.color = color;
+                    self.config.mark_color = color;
+                    self.persist();
+                    invalidate(self.overlay);
+                }
+            }
+            Action::Undo => self.undo(),
+            Action::Pin => {
+                if let Some(frame) = self
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.rendered.as_ref())
+                    .cloned()
+                {
+                    let frame = Rc::new(frame);
+                    self.last = Some(frame.clone());
+                    let original = self.selection.as_ref().and_then(|sel| sel.pin_target);
+                    if let Some(pin) = original.and_then(|id| self.pins.get_mut(&id)) {
+                        pin.frame = frame;
+                        self.close_capture();
+                    } else {
+                        self.close_capture();
+                        self.pin(frame);
+                    }
+                }
+            }
+            Action::CopyShot => {
+                if let Some(frame) = self
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.rendered.as_ref())
+                    .cloned()
+                {
+                    self.finish_image(frame);
+                }
+            }
+            Action::SaveShot => self.save_shot(),
+            Action::BlurStrength | Action::StrokeWidth => {
+                if let Some(sel) = self.selection.as_ref() {
+                    let (panel, _, sf) = self.overlay_position(sel);
+                    if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
+                        let sel = self.selection.as_mut().unwrap();
+                        sel.slider_drag = Some(action);
+                        set_edit_param(sel, action, track, p);
+                        unsafe {
+                            SetCapture(self.overlay);
+                        }
+                        invalidate(self.overlay);
+                    }
+                }
+            }
+            Action::MovePanel => {}
+            Action::CustomColor => self.open_input(InputKind::Color),
+            Action::VideoFps(fps) => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.fps = fps;
+                    self.config.fps = fps;
+                    self.persist();
+                    invalidate(self.overlay);
+                }
+            }
+            Action::Start => self.start_recording(),
+            Action::Stop => self.stop_recording(),
+            Action::Mic | Action::Sound => {
+                if let Some(sel) = self.selection.as_mut() {
+                    if action == Action::Mic {
+                        sel.mic = !sel.mic;
+                    } else {
+                        sel.sound = !sel.sound;
+                    }
+                    invalidate(self.overlay);
+                } else {
+                    if action == Action::Mic {
+                        self.config.mic = !self.config.mic;
+                    } else {
+                        self.config.sound = !self.config.sound;
+                    }
+                    self.persist();
+                    invalidate(self.settings);
+                }
+            }
+            Action::Folder => self.open_input(InputKind::Folder),
+            Action::Hotkey(pin) => {
+                self.listen = Some(pin);
+                self.settings_status = "Нажми новое сочетание. Esc отменяет.".into();
+                hotkey::listen(true);
+                invalidate(self.settings);
+            }
+            Action::Mode => {
+                self.config.default_mode = match self.config.default_mode {
+                    Mode::Shot => Mode::Edit,
+                    Mode::Edit => Mode::Video,
+                    Mode::Video => Mode::Shot,
+                };
+                self.persist();
+                invalidate(self.settings);
+            }
+            Action::Remember => {
+                self.config.remember_mode = !self.config.remember_mode;
+                self.persist();
+                invalidate(self.settings);
+            }
+            Action::Fps => {
+                self.config.fps = if self.config.fps == 30 { 60 } else { 30 };
+                self.persist();
+                invalidate(self.settings);
+            }
+            Action::Cursor => {
+                self.config.cursor = !self.config.cursor;
+                self.persist();
+                invalidate(self.settings);
+            }
+            Action::Autorun => self.toggle_autorun(),
+            Action::NativeSnipping => self.toggle_native_snipping(),
+            Action::Update => self.manual_update(),
+            Action::Mp4 | Action::Gif => {
+                if let Some(view) = self.preview.as_mut().filter(|v| !v.busy) {
+                    view.format = if action == Action::Mp4 {
+                        Format::Mp4
+                    } else {
+                        Format::Gif
+                    };
+                    view.quality = if view.format == Format::Mp4 {
+                        self.config.mp4_quality
+                    } else {
+                        self.config.gif_quality
+                    };
+                    view.status.clear();
+                    invalidate(self.preview_win);
+                }
+            }
+            Action::Quality(index) => {
+                if let Some(view) = self.preview.as_mut().filter(|v| !v.busy) {
+                    view.quality = Quality::ALL[index];
+                    if view.format == Format::Mp4 {
+                        self.config.mp4_quality = view.quality;
+                    } else {
+                        self.config.gif_quality = view.quality;
+                    }
+                    self.persist();
+                    invalidate(self.preview_win);
+                }
+            }
+            Action::SaveExport => self.export_clip(false),
+            Action::CopyExport => self.export_clip(true),
+            Action::Play => {
+                if let Some(view) = self.preview.as_ref() {
+                    shell_open(&view.record.path);
+                }
+            }
+            Action::Reveal => {
+                if let Some(view) = self.preview.as_ref() {
+                    show_in_folder(&view.record.path);
+                }
+            }
+            Action::InputOk => self.close_input(true),
+            Action::InputCancel => self.close_input(false),
+        }
+    }
+
+    fn key(&mut self, hwnd: HWND, key: u16) -> bool {
+        if hwnd == self.settings && key == VK_ESCAPE && self.listen.is_some() {
+            self.cancel_remap();
+            invalidate(hwnd);
+            return true;
+        }
+        if hwnd == self.settings && key == VK_DELETE && self.listen == Some(true) {
+            self.cancel_remap();
+            if self.register_pin(None).is_ok() {
+                self.config.pin = None;
+                self.persist();
+            }
+            invalidate(hwnd);
+            return true;
+        }
+        if hwnd == self.overlay {
+            if key == VK_ESCAPE {
+                self.close_capture();
+                return true;
+            }
+            let control = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+            if control {
+                let action = match key as u8 {
+                    b'C' => Some(Action::CopyShot),
+                    b'S' => Some(Action::SaveShot),
+                    b'Z' => Some(Action::Undo),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.act(action, Point::default());
+                    return true;
+                }
+            }
+            if key == VK_RETURN && self.selection.as_ref().is_some_and(Selection::video_ready) {
+                self.start_recording();
+                return true;
+            }
+        }
+        if key == VK_ESCAPE && (hwnd == self.settings || hwnd == self.preview_win) {
+            hide(hwnd);
+            return true;
+        }
+        false
+    }
+
+    fn undo(&mut self) {
+        if let Some(sel) = self.selection.as_mut() {
+            sel.edits.pop();
+            sel.blur_selection = None;
+            sel.render();
+            invalidate(self.overlay);
+        }
+    }
+    fn finish_image(&mut self, frame: Frame) {
+        let frame = Rc::new(frame);
+        self.last = Some(frame.clone());
+        let result = copy_image(self.service, &frame);
+        if let Err(e) = result {
+            self.notice(&e);
+            return;
+        }
+        self.close_capture();
+    }
+    fn save_shot(&mut self) {
+        let Some(frame) = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.rendered.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&self.config.folder);
+        let path = self.config.folder.join(format!("{}.png", video::name()));
+        if let Some(path) = save_dialog(self.overlay, &path, "png") {
+            match frame.save_png(&path) {
+                Ok(()) => {
+                    self.last = Some(Rc::new(frame));
+                    self.close_capture();
+                    self.notice("Снимок сохранён.");
+                }
+                Err(error) => self.notice(&format!("Не удалось сохранить снимок. {error}")),
+            }
+        }
+    }
+    fn pin_last(&mut self) {
+        if let Some(frame) = self.last.clone() {
+            self.pin(frame);
+        } else {
+            self.notice("Сначала сделай снимок, чтобы закрепить его.");
+        }
+    }
+    fn open_input(&mut self, kind: InputKind) {
+        if self.input.is_some() {
+            return;
+        }
+        self.cancel_remap();
+        let (m, _, work) = monitor(cursor());
+        let sf = monitor_scale(m);
+        let s = |x| ui::scale(sf, x);
+        let value = match kind {
+            InputKind::Folder => self.config.folder.as_os_str().to_owned(),
+            InputKind::Color => {
+                let (r, g, b) = self.config.custom_color;
+                format!("#{r:02X}{g:02X}{b:02X}").into()
+            }
+            InputKind::Text(_) => "".into(),
+        };
+        let rect = center(work, s(520), s(166));
+        unsafe {
+            let hwnd = make("Срез · Ввод", WS_EX_TOOLWINDOW | WS_EX_TOPMOST, rect);
+            if hwnd.is_null() {
+                return;
+            }
+            let edit = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                wide("EDIT").as_ptr(),
+                wide(value).as_ptr(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                s(22),
+                s(64),
+                s(476),
+                s(33),
+                hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if edit.is_null() {
+                DestroyWindow(hwnd);
+                return;
+            }
+            let font = make_font(s(16), false);
+            SendMessageW(edit, WM_SETFONT, font as usize, 1);
+            SendMessageW(edit, 0x00b1, 0, -1);
+            self.input = Some(Input {
+                kind,
+                hwnd,
+                edit,
+                scale: sf,
+                font,
+            });
+            place(hwnd, rect, true);
+            foreground(hwnd);
+            SetFocus(edit);
+        }
+    }
+    fn close_input(&mut self, apply: bool) {
+        let Some(input) = self.input.take() else {
+            return;
+        };
+        let mut value = Vec::new();
+        unsafe {
+            if apply {
+                let len = GetWindowTextLengthW(input.edit);
+                value.resize((len + 1) as usize, 0);
+                GetWindowTextW(input.edit, value.as_mut_ptr(), len + 1);
+                value.truncate(len as usize);
+            }
+            DestroyWindow(input.hwnd);
+            DeleteObject(input.font);
+        }
+        match input.kind {
+            InputKind::Text(p) => {
+                if let Some(sel) = self.selection.as_mut() {
+                    let text = String::from_utf16_lossy(&value);
+                    if !text.trim().is_empty() {
+                        sel.edits.push(Mark::Text(p, text, sel.color));
+                        sel.render();
+                    }
+                    invalidate(self.overlay);
+                    foreground(self.overlay);
+                }
+            }
+            InputKind::Color => {
+                if apply {
+                    let text = String::from_utf16_lossy(&value);
+                    if let Some(color) = capture::parse_color(&text) {
+                        if let Some(sel) = self.selection.as_mut() {
+                            sel.color = color;
+                        }
+                        self.config.custom_color = color;
+                        self.config.mark_color = color;
+                        self.persist();
+                    } else {
+                        self.notice("Введи цвет в формате #RRGGBB, например #BE442E.");
+                    }
+                }
+                invalidate(self.overlay);
+                foreground(self.overlay);
+            }
+            InputKind::Folder => {
+                if apply && !value.is_empty() {
+                    use std::os::windows::ffi::OsStringExt;
+                    let path = PathBuf::from(std::ffi::OsString::from_wide(&value));
+                    if path.is_absolute() && std::fs::create_dir_all(&path).is_ok() {
+                        self.config.folder = path;
+                        self.persist();
+                        self.settings_status = "Папка сохранена".into();
+                    } else {
+                        self.settings_status = "Укажи полный путь к доступной папке.".into();
+                    }
+                }
+                invalidate(self.settings);
+                foreground(self.settings);
+            }
+        }
+    }
+    fn sync_snipping_hook(&self) {
+        hotkey::enable(self.hook_ok && self.config.take_snipping_shortcut);
+    }
+
+    fn toggle_native_snipping(&mut self) {
+        self.cancel_remap();
+        self.settings_status = self.apply_native_snipping().unwrap_or_else(|error| error);
+        invalidate(self.settings);
+    }
+
+    fn apply_native_snipping(&mut self) -> Result<String, String> {
+        use crate::snipping::{self, Effect};
+        let take = !self.config.take_snipping_shortcut;
+        if take && !self.hook_ok {
+            return Err("Срез не смог подключить системный хоткей.".into());
+        }
+        self.config.take_snipping_shortcut = take;
+        if let Err(error) = self.config.save(&self.config_path) {
+            self.config.take_snipping_shortcut = !take;
+            return Err(format!("Не удалось сохранить настройку. {error}"));
+        }
+        let effect = if take {
+            snipping::disable()
+        } else {
+            snipping::restore()
+        };
+        if !take && effect.is_err() {
+            self.config.take_snipping_shortcut = true;
+            let _ = self.config.save(&self.config_path);
+            return Err("Не удалось восстановить «Ножницы». Проверь разрешения Windows.".into());
+        }
+        self.sync_snipping_hook();
+        if let Err(error) = self.register_primary(self.config.capture_binding()) {
+            if !take && self.capture_hotkey == Some(Hotkey::CAPTURE) {
+                self.capture_hotkey = None;
+            }
+            self.tray(NIM_MODIFY);
+            return Err(format!("{error} Захват доступен из трея."));
+        }
+        self.tray(NIM_MODIFY);
+        Ok(match (take, effect) {
+            (true, Ok(Effect::Policy)) => {
+                "Штатные «Ножницы» отключены. Win + Shift + S открывает Срез.".into()
+            }
+            (true, Ok(Effect::Shortcut)) => {
+                "Win + Shift + S открывает Срез. «Ножницы» доступны из «Пуска».".into()
+            }
+            (true, Ok(Effect::Restricted)) => {
+                "Хоткей назначен Срезу. Windows запретила системное отключение «Ножниц».".into()
+            }
+            (true, Ok(Effect::External)) => {
+                "Хоткей передан Срезу. Действующая политика Windows сохранена.".into()
+            }
+            (false, Ok(Effect::External)) => {
+                "Хоткей возвращён Windows. «Ножницы» ограничены действующей политикой.".into()
+            }
+            (false, Ok(_)) => "Win + Shift + S снова у штатных «Ножниц».".into(),
+            (true, Err(_)) => "Хоткей передан Срезу. Системный запрет применить не удалось.".into(),
+            (false, Err(_)) => {
+                unreachable!("restore errors are handled before moving the shortcut")
+            }
+        })
+    }
+
+    fn toggle_autorun(&mut self) {
+        let enable = !self.config.autorun;
+        let result = (|| -> Result<(), String> {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+            let name = wide("Srez");
+            let mut handle: HKEY = null_mut();
+            unsafe {
+                let code = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    0,
+                    null(),
+                    0,
+                    KEY_SET_VALUE,
+                    null(),
+                    &mut handle,
+                    null_mut(),
+                );
+                if code != ERROR_SUCCESS {
+                    return Err(format!("Windows вернула код {code}."));
+                }
+                let result = if enable {
+                    let mut string = std::ffi::OsString::from("\"");
+                    string.push(exe);
+                    string.push("\"");
+                    let data = wide(string);
+                    RegSetValueExW(
+                        handle,
+                        name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        data.as_ptr().cast(),
+                        (data.len() * 2) as u32,
+                    )
+                } else {
+                    RegDeleteValueW(handle, name.as_ptr())
+                };
+                RegCloseKey(handle);
+                if result == ERROR_SUCCESS || (!enable && result == ERROR_FILE_NOT_FOUND) {
+                    Ok(())
+                } else {
+                    Err(format!("Windows вернула код {result}."))
+                }
+            }
+        })();
+        match result {
+            Ok(()) => {
+                self.config.autorun = enable;
+                self.persist();
+                self.settings_status.clear();
+            }
+            Err(err) => self.settings_status = format!("Не удалось изменить автозапуск. {err}"),
+        }
+        invalidate(self.settings);
+    }
+}
+fn window_area(hwnd: HWND) -> Rect {
+    let mut bounds: RECT = unsafe { zeroed() };
+    unsafe {
+        GetWindowRect(hwnd, &mut bounds);
+    }
+    rect(bounds)
+}
+fn invalidate_area(hwnd: HWND, r: Rect) {
+    if r.w > 0 && r.h > 0 {
+        unsafe {
+            InvalidateRect(hwnd, &win_rect(r), 0);
+        }
+    }
+}
+fn cover(a: Rect, b: Rect) -> Rect {
+    if a.w == 0 || a.h == 0 {
+        return b;
+    }
+    if b.w == 0 || b.h == 0 {
+        return a;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
+}
+fn mark_bounds(mark: &Mark) -> Rect {
+    match mark {
+        Mark::Arrow(a, b, _, width) => capture::stroke_bounds(&[*a, *b], *width).inset(-14),
+        Mark::Pen(points, _, width) | Mark::BlurBrush(points, width, _) => {
+            capture::stroke_bounds(points, *width)
+        }
+        Mark::Box(r, _, width) => r.inset(-(*width as i32)),
+        Mark::Blur(r, _) | Mark::Mask(r) => r.inset(-3),
+        Mark::Text(p, _, _) => Rect::new(p.x, p.y, 1, 1),
+    }
+}
+fn set_edit_param(sel: &mut Selection, action: Action, slider: Rect, p: Point) {
+    let ratio = ((p.x - slider.x) as f64 / slider.w.max(1) as f64).clamp(0., 1.);
+    match action {
+        Action::StrokeWidth if sel.tool == Tool::BlurBrush => {
+            sel.blur_width = (8. + ratio * 152.).round() as u32
+        }
+        Action::StrokeWidth => sel.stroke_width = (1. + ratio * 29.).round() as u32,
+        Action::BlurStrength => {
+            sel.blur = (3. + ratio * 37.).round() as u32;
+            if let Some(Mark::Blur(_, strength)) =
+                sel.blur_selection.and_then(|i| sel.edits.get_mut(i))
+            {
+                if *strength != sel.blur {
+                    *strength = sel.blur;
+                    sel.render();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+fn timeline_at(bar: Rect, p: Point) -> f64 {
+    ((p.x - bar.x) as f64 / bar.w.max(1) as f64).clamp(0., 1.)
+}
+
+impl App {
+    fn start_recording(&mut self) {
+        if self.preview.as_ref().is_some_and(|v| v.busy) {
+            self.notice("Дождись завершения текущего экспорта.");
+            return;
+        }
+        let Some(sel) = self.selection.as_ref().filter(|s| s.video_ready()) else {
+            return;
+        };
+        if video::ffmpeg().is_none() {
+            self.notice("Оставь ffmpeg.exe в одной папке со «Срез.exe».");
+            return;
+        }
+        let area = sel.target.offset(sel.desk.x, sel.desk.y);
+        let (handle, screen, work) = monitor(Point::new(area.x + area.w / 2, area.y + area.h / 2));
+        let region = area.intersect(screen);
+        let region = Rect::new(region.x, region.y, region.w & !1, region.h & !1);
+        let job = video::Job {
+            region,
+            monitor: screen,
+            output: video::output_id(handle as isize),
+            fps: sel.fps,
+            cursor: self.config.cursor,
+            mic: sel.mic,
+            sound: sel.sound,
+            folder: self.config.folder.clone(),
+            temp: self.cache.clone(),
+        };
+        self.bar_scale = monitor_scale(handle);
+        let (w, h) = (
+            ui::scale(self.bar_scale, 238),
+            ui::scale(self.bar_scale, 51),
+        );
+        let margin = ui::scale(self.bar_scale, 10);
+        let x = (area.x + (area.w - w) / 2).clamp(work.x, (work.right() - w).max(work.x));
+        let y = if area.y - h - margin >= work.y {
+            area.y - h - margin
+        } else if area.bottom() + h + margin <= work.bottom() {
+            area.bottom() + margin
+        } else {
+            work.y
+        };
+        self.close_capture();
+        unsafe {
+            DwmFlushForCapture();
+            SetWindowDisplayAffinity(self.recorder, WDA_EXCLUDEFROMCAPTURE);
+        }
+        let stop = video::start(job, self.tx.clone());
+        self.record = Some(Rec {
+            stop,
+            started: None,
+            stopping: false,
+        });
+        place(self.recorder, Rect::new(x, y, w, h), true);
+        self.arm();
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(rec) = self.record.as_mut() {
+            rec.stop.store(true, Ordering::Relaxed);
+            rec.stopping = true;
+            invalidate(self.recorder);
+        }
+    }
+
+    fn show_preview(&mut self) {
+        if self.preview.is_none() {
+            return;
+        }
+        let (handle, _, work) = monitor(cursor());
+        self.preview_scale = fitting_scale(monitor_scale(handle), work, 650, 606);
+        let sf = self.preview_scale;
+        place(
+            self.preview_win,
+            center(work, ui::scale(sf, 650), ui::scale(sf, 606)),
+            false,
+        );
+        foreground(self.preview_win);
+    }
+
+    fn open_recording(&mut self, record: Recording) {
+        self.generation += 1;
+        video::thumbnail(record.path.clone(), 0.0, self.generation, self.tx.clone());
+        self.preview = Some(Preview {
+            clip: Clip {
+                from: 0.,
+                to: record.elapsed,
+            },
+            format: Format::Mp4,
+            quality: self.config.mp4_quality,
+            record,
+            busy: false,
+            poster: None,
+            poster_pending: true,
+            number: self.generation,
+            trim_drag: None,
+            requested: None,
+            status: String::new(),
+        });
+        self.show_preview();
+    }
+
+    fn trim(&mut self, p: Point) {
+        let (_, bar) = self.preview_layout();
+        if let Some(view) = self.preview.as_mut() {
+            let t = timeline_at(bar, p) * view.record.elapsed;
+            let minimum = 0.1_f64.min(view.record.elapsed);
+            match view.trim_drag {
+                Some(true) => {
+                    view.clip.to = t.clamp(
+                        (view.clip.from + minimum).min(view.record.elapsed),
+                        view.record.elapsed,
+                    )
+                }
+                Some(false) => view.clip.from = t.clamp(0., (view.clip.to - minimum).max(0.)),
+                None => return,
+            }
+            view.requested = Some((t.min((view.record.elapsed - 0.1).max(0.)), Instant::now()));
+            invalidate(self.preview_win);
+            self.arm();
+        }
+    }
+
+    fn export_clip(&mut self, copy: bool) {
+        let Some(view) = self.preview.as_mut().filter(|v| !v.busy) else {
+            return;
+        };
+        let format = view.format;
+        let ext = format.extension();
+        let path = if copy {
+            self.cache.join(format!("{}.{ext}", video::name()))
+        } else {
+            let default = self.config.folder.join(format!("{}.{ext}", video::name()));
+            let Some(path) = save_dialog(self.preview_win, &default, ext) else {
+                return;
+            };
+            path
+        };
+        if path == view.record.path {
+            view.status = "Выбери другое имя, чтобы сохранить исходную запись.".into();
+            invalidate(self.preview_win);
+            return;
+        }
+        let untrimmed =
+            view.clip.from < 0.005 && (view.clip.to - view.record.elapsed).abs() < 0.005;
+        if copy && format == Format::Mp4 && view.quality == Quality::High && untrimmed {
+            view.status = match copy_file(self.service, &view.record.path) {
+                Ok(()) => "MP4 скопирован".into(),
+                Err(e) => e,
+            };
+            invalidate(self.preview_win);
+            return;
+        }
+        view.busy = true;
+        view.status = if format == Format::Gif {
+            "Готовим GIF…".into()
+        } else {
+            "Готовим MP4…".into()
+        };
+        video::export(
+            view.record.path.clone(),
+            path,
+            view.clip,
+            view.profile(),
+            format,
+            copy,
+            self.tx.clone(),
+        );
+        invalidate(self.preview_win);
+        self.arm();
+    }
+
+    fn arm(&self) {
+        unsafe {
+            SetTimer(self.service, 1, 100, None);
+        }
+    }
+    fn tick(&mut self) {
+        if self.poll_updates() {
+            return;
+        }
+
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Started => {
+                    if let Some(r) = self.record.as_mut() {
+                        r.started = Some(Instant::now());
+                    }
+                }
+                Event::Recorded(result) => {
+                    self.record = None;
+                    hide(self.recorder);
+                    if self.exiting {
+                        self.shutdown();
+                        return;
+                    }
+                    match result {
+                        Ok(record) => self.open_recording(record),
+                        Err(err) => self.notice(&err),
+                    };
+                }
+                Event::Poster(id, frame) => {
+                    if let Some(view) = self.preview.as_mut().filter(|v| v.number == id) {
+                        if frame.is_some() {
+                            view.poster = frame;
+                        }
+                        view.poster_pending = false;
+                        invalidate(self.preview_win);
+                    }
+                }
+                Event::Exported(result, copy) => {
+                    let status = match result {
+                        Ok(path) if copy => match copy_file(self.service, &path) {
+                            Ok(()) => format!(
+                                "{} скопирован",
+                                path.extension()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_uppercase()
+                            ),
+                            Err(err) => err,
+                        },
+                        Ok(path) => {
+                            self.notice(&format!(
+                                "Сохранено: {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            "Файл сохранён".into()
+                        }
+                        Err(err) => format!("Экспорт не удался. {err}"),
+                    };
+                    if let Some(view) = self.preview.as_mut() {
+                        view.busy = false;
+                        view.status = status;
+                        invalidate(self.preview_win);
+                    }
+                    if self.exiting && self.record.is_none() {
+                        self.shutdown();
+                        return;
+                    }
+                }
+            }
+        }
+        if self.record.is_some() {
+            invalidate(self.recorder);
+        }
+        if let Some(view) = self.preview.as_mut() {
+            if let Some((at, _)) = view
+                .requested
+                .filter(|(_, when)| when.elapsed() >= Duration::from_millis(170))
+            {
+                view.requested = None;
+                self.generation += 1;
+                view.number = self.generation;
+                view.poster_pending = true;
+                video::thumbnail(view.record.path.clone(), at, view.number, self.tx.clone());
+            }
+        }
+        if self.record.is_none()
+            && !self.update.busy()
+            && !self
+                .preview
+                .as_ref()
+                .is_some_and(|v| v.busy || v.poster_pending || v.requested.is_some())
+        {
+            unsafe {
+                KillTimer(self.service, 1);
+            }
+        }
+    }
+
+    fn check_update(&mut self, manual: bool) {
+        if self.update.busy() {
+            return;
+        }
+        if crate::snipping::installed_folder().is_none() {
+            if manual {
+                self.settings_status =
+                    "Встроенное обновление доступно после установки Среза из EXE.".into();
+                invalidate(self.settings);
+            }
+            return;
+        }
+        self.manual_update_check = manual;
+        self.update = updates::State::Checking;
+        updates::check(self.update_tx.clone());
+        self.arm();
+        invalidate(self.settings);
+    }
+
+    fn manual_update(&mut self) {
+        if self.update.busy() {
+            return;
+        }
+        let Some(release) = self.update.release().cloned() else {
+            self.check_update(true);
+            return;
+        };
+        if self.record.is_some()
+            || self.selection.is_some()
+            || self.preview.as_ref().is_some_and(|v| v.busy)
+        {
+            self.settings_status = "Заверши захват или экспорт, затем запусти обновление.".into();
+            self.notice(&self.settings_status);
+            invalidate(self.settings);
+            return;
+        }
+        self.settings_status = "Скачиваем обновление. Срез сам откроется после установки.".into();
+        self.update = updates::State::Downloading(release.clone());
+        updates::download(release, self.update_tx.clone());
+        self.arm();
+        invalidate(self.settings);
+    }
+
+    fn poll_updates(&mut self) -> bool {
+        while let Ok(event) = self.update_rx.try_recv() {
+            match event {
+                updates::Event::Checked(result) => {
+                    self.update = match result {
+                        Ok(Some(release)) => {
+                            if self.announced_update.as_deref() != Some(&release.version) {
+                                self.notice(&format!(
+                                    "Доступен Срез {}. Обновление есть в меню трея.",
+                                    release.version
+                                ));
+                                self.announced_update = Some(release.version.clone());
+                            }
+                            if self.manual_update_check {
+                                self.settings_status = "Обновление готово к загрузке.".into();
+                            }
+                            updates::State::Available(release)
+                        }
+                        Ok(None) => {
+                            if self.manual_update_check {
+                                self.settings_status = "Установлена последняя версия.".into();
+                            }
+                            updates::State::Idle
+                        }
+                        Err(message) => {
+                            if self.manual_update_check {
+                                self.settings_status = message;
+                            }
+                            updates::State::Failed(None)
+                        }
+                    };
+                }
+                updates::Event::Ready(result, release) => {
+                    let result = result.and_then(|payload| {
+                        if self.record.is_some()
+                            || self.selection.is_some()
+                            || self.preview.as_ref().is_some_and(|v| v.busy)
+                        {
+                            return Err("Сначала заверши захват или экспорт.".into());
+                        }
+                        payload.start()
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.shutdown();
+                            return true;
+                        }
+                        Err(message) => {
+                            self.settings_status = message;
+                            self.notice(&self.settings_status);
+                            self.update = updates::State::Failed(Some(release));
+                        }
+                    }
+                }
+            }
+            self.tray(NIM_MODIFY);
+            invalidate(self.settings);
+        }
+        false
+    }
+
+    fn exit(&mut self) {
+        if self.record.is_some() || self.preview.as_ref().is_some_and(|v| v.busy) {
+            self.exiting = true;
+            self.stop_recording();
+            return;
+        }
+        self.shutdown();
+    }
+    fn shutdown(&mut self) {
+        self.unregister_primary(self.capture_hotkey);
+        hotkey::enable(false);
+        hotkey::listen(false);
+        unsafe {
+            UnregisterHotKey(self.service, PIN_HOTKEY);
+        }
+        self.tray(NIM_DELETE);
+        unsafe {
+            if !self.icon.is_null() {
+                DestroyIcon(self.icon);
+            }
+            if !self.update_icon.is_null() {
+                DestroyIcon(self.update_icon);
+            }
+            PostQuitMessage(0);
+        }
+    }
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    #[link_name = "DwmFlush"]
+    fn DwmFlushForCapture() -> i32;
+}

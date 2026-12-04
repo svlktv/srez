@@ -1,0 +1,815 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+use super::*;
+use crate::ui::{Button, Icon, Style};
+use windows_sys::Win32::Graphics::Gdi::HDC;
+
+impl App {
+    pub(super) fn overlay_position(&self, sel: &Selection) -> (Rect, Rect, f32) {
+        let width = if sel.editing() {
+            630
+        } else if sel.mode == Mode::Video {
+            534
+        } else {
+            340
+        };
+        let height = if sel.editing() && tool_options(sel.tool) {
+            94
+        } else if sel.mode == Mode::Video {
+            102
+        } else {
+            54
+        };
+        let editor_screen = || {
+            let global = sel.target.offset(sel.desk.x, sel.desk.y);
+            let (_, screen, _) =
+                monitor(Point::new(global.x + global.w / 2, global.y + global.h / 2));
+            screen.offset(-sel.desk.x, -sel.desk.y)
+        };
+        let screen = sel.toolbar_position.map_or_else(
+            || {
+                if sel.editing() {
+                    editor_screen()
+                } else {
+                    sel.panel_monitor
+                }
+            },
+            |(_, screen)| screen,
+        );
+        let sf = sel
+            .scale
+            .min((screen.w - 16).max(1) as f32 / width as f32)
+            .min((screen.h - 16).max(1) as f32 / height as f32);
+        let s = |x| ui::scale(sf, x);
+        let position = capture::placed_toolbar(
+            sel.editing().then_some(sel.target),
+            screen,
+            (s(width), s(height)),
+            s(13),
+            sel.toolbar_position.map(|(position, _)| position),
+        );
+        (position, screen, sf)
+    }
+
+    pub(super) fn overlay_layout(&self, sel: &Selection) -> (Rect, Vec<Button>) {
+        let (panel, _, sf) = self.overlay_position(sel);
+        let s = |x| ui::scale(sf, x);
+        let item = |x, y, w, h| Rect::new(panel.x + s(x), panel.y + s(y), s(w), s(h));
+        let mut buttons = vec![Button::new(
+            item(6, 8, 24, 38),
+            Action::MovePanel,
+            "",
+            Some(Icon::Grip),
+            Style::Plain,
+        )];
+        if sel.editing() {
+            for (i, tool) in [
+                Tool::Pen,
+                Tool::Arrow,
+                Tool::Box,
+                Tool::Text,
+                Tool::BlurBrush,
+                Tool::Blur,
+                Tool::Mask,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                buttons.push(Button::new(
+                    item(32 + i as i32 * 34, 8, 32, 38),
+                    Action::Tool(tool),
+                    "",
+                    Some(tool.into()),
+                    if sel.tool == tool {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    },
+                ));
+            }
+            for (i, color) in capture::COLORS.into_iter().enumerate() {
+                let w = if sel.color == color { 24 } else { 22 };
+                buttons.push(Button::new(
+                    item(278 + i as i32 * 24, 15, w, 24),
+                    Action::Color(i),
+                    "",
+                    None,
+                    Style::Swatch(color),
+                ));
+            }
+            buttons.push(Button::new(
+                item(401, 9, 32, 36),
+                Action::CustomColor,
+                "",
+                Some(Icon::Plus),
+                Style::Quiet,
+            ));
+            let (icon, action) = if sel.pin_target.is_some() {
+                (Icon::Confirm, Action::Pin)
+            } else {
+                (Icon::Copy, Action::CopyShot)
+            };
+            buttons.extend([
+                Button::new(
+                    item(444, 9, 30, 36),
+                    Action::Undo,
+                    "",
+                    Some(Icon::Undo),
+                    Style::Plain,
+                ),
+                Button::new(
+                    item(475, 9, 30, 36),
+                    Action::SaveShot,
+                    "",
+                    Some(Icon::Save),
+                    Style::Plain,
+                ),
+                Button::new(
+                    item(506, 9, 30, 36),
+                    if sel.pin_target.is_some() {
+                        Action::CopyShot
+                    } else {
+                        Action::Pin
+                    },
+                    "",
+                    Some(if sel.pin_target.is_some() {
+                        Icon::Copy
+                    } else {
+                        Icon::Pin
+                    }),
+                    Style::Plain,
+                ),
+                Button::new(item(543, 9, 49, 36), action, "", Some(icon), Style::Primary),
+                Button::new(
+                    item(594, 9, 30, 36),
+                    Action::Close,
+                    "",
+                    Some(Icon::Close),
+                    Style::Plain,
+                ),
+            ]);
+            for action in [Action::StrokeWidth, Action::BlurStrength] {
+                if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
+                    buttons.push(Button::new(track, action, "", None, Style::Plain));
+                }
+            }
+        } else {
+            buttons.extend([
+                Button::new(
+                    item(34, 8, 102, 38),
+                    Action::Shot,
+                    "Снимок",
+                    Some(Icon::Shot),
+                    if sel.mode == Mode::Shot {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    },
+                ),
+                Button::new(
+                    item(140, 8, 89, 38),
+                    Action::Video,
+                    "Видео",
+                    Some(Icon::Video),
+                    if sel.mode == Mode::Video {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    },
+                ),
+                Button::new(
+                    item(234, 8, 52, 38),
+                    Action::Edit,
+                    "",
+                    Some(Icon::Pen),
+                    if sel.mode == Mode::Edit {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    },
+                ),
+                Button::new(
+                    item(if sel.mode == Mode::Video { 489 } else { 295 }, 8, 36, 38),
+                    Action::Close,
+                    "",
+                    Some(Icon::Close),
+                    Style::Plain,
+                ),
+            ]);
+            if sel.mode == Mode::Video {
+                buttons.extend([
+                    Button::new(
+                        item(34, 55, 108, 36),
+                        Action::Mic,
+                        "Микрофон",
+                        Some(Icon::Mic),
+                        if sel.mic { Style::Active } else { Style::Quiet },
+                    ),
+                    Button::new(
+                        item(147, 55, 129, 36),
+                        Action::Sound,
+                        "Звук системы",
+                        Some(Icon::Sound),
+                        if sel.sound {
+                            Style::Active
+                        } else {
+                            Style::Quiet
+                        },
+                    ),
+                    Button::new(
+                        item(284, 55, 59, 36),
+                        Action::VideoFps(30),
+                        "30 FPS",
+                        None,
+                        if sel.fps == 30 {
+                            Style::Active
+                        } else {
+                            Style::Quiet
+                        },
+                    ),
+                    Button::new(
+                        item(347, 55, 59, 36),
+                        Action::VideoFps(60),
+                        "60 FPS",
+                        None,
+                        if sel.fps == 60 {
+                            Style::Active
+                        } else {
+                            Style::Quiet
+                        },
+                    ),
+                ]);
+                if sel.video_ready() {
+                    buttons.push(Button::new(
+                        item(417, 55, 108, 36),
+                        Action::Start,
+                        "Начать",
+                        None,
+                        Style::Primary,
+                    ));
+                }
+            }
+        }
+        for button in &mut buttons {
+            button.light = true;
+        }
+        (panel, buttons)
+    }
+
+    pub(super) fn editor_slider(tool: Tool, panel: Rect, sf: f32, action: Action) -> Option<Rect> {
+        let s = |x| ui::scale(sf, x);
+        let (x, w) = match (tool, action) {
+            (Tool::BlurBrush, Action::StrokeWidth) => (130, 120),
+            (Tool::BlurBrush, Action::BlurStrength) => (432, 120),
+            (Tool::Blur, Action::BlurStrength) => (132, 389),
+            (Tool::Pen | Tool::Arrow | Tool::Box, Action::StrokeWidth) => (132, 389),
+            _ => return None,
+        };
+        Some(Rect::new(panel.x + s(x), panel.y + s(59), s(w), s(25)))
+    }
+
+    pub(super) fn settings_action(&self, p: Point, area: Rect) -> Option<crate::settings::Control> {
+        crate::settings::hit(
+            p.x * crate::settings::WIDTH / area.w.max(1),
+            p.y * crate::settings::HEIGHT / area.h.max(1),
+        )
+    }
+
+    pub(super) fn record_layout(&self) -> Vec<Button> {
+        let s = |x| ui::scale(self.bar_scale, x);
+        let text = if self.record.as_ref().is_some_and(|r| r.stopping) {
+            "Сохраняем"
+        } else {
+            "Стоп"
+        };
+        vec![Button::new(
+            Rect::new(s(137), s(8), s(92), s(35)),
+            Action::Stop,
+            text,
+            Some(Icon::Stop),
+            Style::Danger,
+        )]
+    }
+    pub(super) fn preview_layout(&self) -> (Vec<Button>, Rect) {
+        let s = |x| ui::scale(self.preview_scale, x);
+        let item = |x, y, w, h| Rect::new(s(x), s(y), s(w), s(h));
+        let Some(view) = self.preview.as_ref() else {
+            return (Vec::new(), Rect::default());
+        };
+        let mut buttons = vec![
+            Button::new(
+                item(601, 17, 32, 32),
+                Action::Close,
+                "",
+                Some(Icon::Close),
+                Style::Quiet,
+            ),
+            Button::new(
+                item(25, 395, 59, 32),
+                Action::Mp4,
+                "MP4",
+                None,
+                if view.format == Format::Mp4 {
+                    Style::Active
+                } else {
+                    Style::Quiet
+                },
+            ),
+            Button::new(
+                item(92, 395, 59, 32),
+                Action::Gif,
+                "GIF",
+                None,
+                if view.format == Format::Gif {
+                    Style::Active
+                } else {
+                    Style::Quiet
+                },
+            ),
+            Button::new(
+                item(450, 395, 174, 32),
+                Action::Play,
+                "Смотреть исходник",
+                None,
+                Style::Quiet,
+            ),
+            Button::new(
+                item(25, 504, 153, 39),
+                Action::CopyExport,
+                "Копировать",
+                Some(Icon::Copy),
+                Style::Primary,
+            ),
+            Button::new(
+                item(188, 504, 151, 39),
+                Action::SaveExport,
+                "Сохранить",
+                Some(Icon::Save),
+                Style::Quiet,
+            ),
+            Button::new(
+                item(450, 504, 174, 39),
+                Action::Reveal,
+                "Показать в папке",
+                None,
+                Style::Quiet,
+            ),
+        ];
+        for (i, quality) in Quality::ALL.into_iter().enumerate() {
+            buttons.push(Button::new(
+                item(25 + i as i32 * 114, 444, 105, 33),
+                Action::Quality(i),
+                quality.label(),
+                None,
+                if view.quality == quality {
+                    Style::Active
+                } else {
+                    Style::Quiet
+                },
+            ));
+        }
+        (buttons, item(34, 342, 580, 26))
+    }
+    pub(super) fn input_layout(&self) -> Vec<Button> {
+        let Some(input) = self.input.as_ref() else {
+            return Vec::new();
+        };
+        let s = |x| ui::scale(input.scale, x);
+        vec![
+            Button::new(
+                Rect::new(s(279), s(114), s(102), s(34)),
+                Action::InputCancel,
+                "Отмена",
+                None,
+                Style::Quiet,
+            ),
+            Button::new(
+                Rect::new(s(391), s(114), s(107), s(34)),
+                Action::InputOk,
+                "Готово",
+                None,
+                Style::Primary,
+            ),
+        ]
+    }
+
+    pub(super) fn draw(&self, hwnd: HWND) {
+        paint(hwnd, |dc, dirty| {
+            if hwnd == self.overlay {
+                if let Some(view) = self.selection.as_ref() {
+                    self.paint_overlay(dc, view, dirty);
+                }
+            } else if hwnd == self.settings {
+                self.paint_settings(dc, client(hwnd));
+            } else if hwnd == self.recorder {
+                self.paint_recorder(dc, client(hwnd));
+            } else if hwnd == self.preview_win {
+                self.paint_preview(dc, client(hwnd));
+            } else if self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) {
+                let input = self.input.as_ref().unwrap();
+                let s = |x| ui::scale(input.scale, x);
+                fill(dc, client(hwnd), BACK);
+                outline(dc, client(hwnd), LINE, 1);
+                let caption = match input.kind {
+                    InputKind::Folder => "Папка экспорта",
+                    InputKind::Color => "Цвет кисти · HEX",
+                    InputKind::Text(_) => "Текст на снимке",
+                };
+                label(
+                    dc,
+                    Rect::new(s(22), s(13), s(460), s(39)),
+                    caption,
+                    s(19),
+                    true,
+                    TEXT,
+                    false,
+                );
+                for button in self.input_layout() {
+                    button.paint(dc, self.hover, input.scale);
+                }
+            } else if let Some(pin) = self.pins.get(&(hwnd as isize)) {
+                self.paint_pin(dc, client(hwnd), pin);
+            }
+        });
+    }
+
+    fn paint_overlay(&self, dc: HDC, sel: &Selection, dirty: Rect) {
+        let sf = sel.scale;
+        let s = |x| ui::scale(sf, x);
+        let area = sel.shot.bounds();
+        let target = sel.target;
+        if sel.mode == Mode::Video {
+            fill(dc, dirty, (0, 0, 0));
+            if target.w > 0 && target.h > 0 {
+                fill(dc, target, (1, 2, 3));
+            }
+        } else {
+            blit(dc, &sel.dim, area);
+            if target.w > 0 && target.h > 0 {
+                if let Some(frame) = sel.rendered.as_ref() {
+                    blit(dc, frame, target);
+                } else {
+                    unsafe {
+                        let saved = SaveDC(dc);
+                        IntersectClipRect(dc, target.x, target.y, target.right(), target.bottom());
+                        blit(dc, &sel.shot, area);
+                        RestoreDC(dc, saved);
+                    }
+                }
+            }
+        }
+        if target.w > 1 && target.h > 1 {
+            outline(dc, target, ACCENT, s(2).max(1));
+            if let Some(mark) = sel.drawing.as_ref() {
+                draw_mark_preview(dc, mark, sel);
+            }
+            if let Some(Mark::Blur(r, _)) = sel.blur_selection.and_then(|i| sel.edits.get(i)) {
+                outline(dc, sel.project_rect(*r).inset(-1), ACCENT, 1);
+            }
+            if !sel.editing() {
+                let tag = Rect::new(target.right() - s(95), target.bottom() + s(8), s(95), s(24));
+                if area.intersect(tag) == tag {
+                    round(dc, tag, s(6), PANEL, LINE);
+                    label(
+                        dc,
+                        tag,
+                        &format!("{} × {}", target.w, target.h),
+                        s(11),
+                        false,
+                        TEXT,
+                        true,
+                    );
+                }
+            }
+        }
+        if sel.drawing.is_some()
+            || self
+                .input
+                .as_ref()
+                .is_some_and(|input| matches!(input.kind, InputKind::Text(_)))
+        {
+            return;
+        }
+        let (panel, buttons) = self.overlay_layout(sel);
+        let (_, bounds, sf) = self.overlay_position(sel);
+        let s = |x| ui::scale(sf, x);
+        round(dc, panel, s(14), srez_ui::PAPER, srez_ui::RULE);
+        for button in &buttons {
+            if !matches!(button.action, Action::StrokeWidth | Action::BlurStrength) {
+                button.paint(dc, sel.hover, sf);
+            }
+        }
+        if sel.editing() {
+            fill(
+                dc,
+                Rect::new(panel.x + s(272), panel.y + s(14), 1, s(25)),
+                srez_ui::RULE,
+            );
+            fill(
+                dc,
+                Rect::new(panel.x + s(437), panel.y + s(14), 1, s(25)),
+                srez_ui::RULE,
+            );
+            if let Some(index) = capture::COLORS.iter().position(|color| *color == sel.color) {
+                outline(
+                    dc,
+                    Rect::new(
+                        panel.x + s(280 + index as i32 * 24),
+                        panel.y + s(17),
+                        s(20),
+                        s(20),
+                    ),
+                    srez_ui::ACCENT,
+                    1,
+                );
+            }
+            let color_preview = Rect::new(panel.x + s(407), panel.y + s(38), s(19), s(3));
+            fill(dc, color_preview, sel.color);
+            for (action, name, value, min, max) in [
+                (
+                    Action::StrokeWidth,
+                    if sel.tool == Tool::BlurBrush {
+                        "Размер кисти"
+                    } else {
+                        "Толщина"
+                    },
+                    sel.brush_size(),
+                    if sel.tool == Tool::BlurBrush { 8 } else { 1 },
+                    if sel.tool == Tool::BlurBrush { 160 } else { 30 },
+                ),
+                (Action::BlurStrength, "Размытие", sel.blur, 3, 40),
+            ] {
+                if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
+                    let title = Rect::new(track.x - s(111), track.y, s(103), track.h);
+                    label(dc, title, name, s(13), false, srez_ui::INK, false);
+                    ui::light_slider(dc, track, (value - min) as f64 / (max - min) as f64, sf);
+                    label(
+                        dc,
+                        Rect::new(track.right() + s(8), track.y, s(60), track.h),
+                        &format!("{} px", value),
+                        s(12),
+                        false,
+                        srez_ui::MUTED,
+                        false,
+                    );
+                }
+            }
+        }
+        let caption = ui::hit(&buttons, sel.hover).and_then(|action| match action {
+            Action::Edit => Some("Снимок с разметкой"),
+            Action::MovePanel => Some("Перетащить панель"),
+            Action::Tool(tool) => Some(tool.label()),
+            Action::Pin if sel.pin_target.is_some() => Some("Применить к снимку"),
+            Action::Pin => Some("Закрепить поверх окон"),
+            Action::Undo => Some("Отменить · Ctrl+Z"),
+            Action::SaveShot => Some("Сохранить PNG · Ctrl+S"),
+            Action::CopyShot => Some("Копировать · Ctrl+C"),
+            Action::CustomColor => Some("Свой цвет · HEX"),
+            _ => None,
+        });
+        if let Some(caption) = caption {
+            let below = panel.bottom() + s(7);
+            let y = if below + s(28) <= bounds.bottom() {
+                below
+            } else {
+                (panel.y - s(35)).max(bounds.y)
+            };
+            let bubble = Rect::new(panel.x + (panel.w - s(204)) / 2, y, s(204), s(28));
+            round(dc, bubble, s(7), srez_ui::PAPER, srez_ui::RULE);
+            label(dc, bubble, caption, s(12), false, srez_ui::INK, true);
+        }
+    }
+
+    fn paint_settings(&self, dc: HDC, area: Rect) {
+        use crate::settings::{self, View};
+        let view = View {
+            config: &self.config,
+            capture: self.capture_hotkey,
+            pin: self.pin_hotkey,
+            listen: self.listen,
+            hook_ok: self.hook_ok,
+            hover: self.settings_action(self.hover, area),
+            status: &self.settings_status,
+            update: &self.update.label(),
+            version: env!("CARGO_PKG_VERSION"),
+        };
+        if let Some(frame) = settings::render(&view, area.w.max(1) as u32, area.h.max(1) as u32) {
+            let frame = ui::frame_from_rgba(frame);
+            blit(dc, &frame, area);
+        }
+    }
+
+    fn paint_recorder(&self, dc: HDC, area: Rect) {
+        let sf = self.bar_scale;
+        let s = |x| ui::scale(sf, x);
+        let Some(rec) = self.record.as_ref() else {
+            return;
+        };
+        fill(dc, area, BACK);
+        round(dc, area, s(12), PANEL, LINE);
+        let dot = Rect::new(s(14), s(21), s(9), s(9));
+        round(dc, dot, s(4), (255, 114, 124), (255, 114, 124));
+        let token = if rec.stopping {
+            "Завершение…".to_owned()
+        } else {
+            rec.started.map_or_else(
+                || "Запуск…".into(),
+                |time| stamp(time.elapsed().as_secs_f64(), false),
+            )
+        };
+        label(
+            dc,
+            Rect::new(s(32), s(8), s(99), s(35)),
+            &token,
+            s(14),
+            true,
+            TEXT,
+            false,
+        );
+        for button in self.record_layout() {
+            button.paint(dc, self.hover, sf);
+        }
+    }
+
+    fn paint_preview(&self, dc: HDC, area: Rect) {
+        let sf = self.preview_scale;
+        let s = |x| ui::scale(sf, x);
+        let r = |x, y, w, h| Rect::new(s(x), s(y), s(w), s(h));
+        let Some(view) = self.preview.as_ref() else {
+            return;
+        };
+        fill(dc, area, BACK);
+        outline(dc, area, LINE, 1);
+        label(dc, r(25, 15, 500, 40), "Запись", s(23), true, TEXT, false);
+        let picture = r(25, 65, 599, 262);
+        round(dc, picture, s(10), (16, 16, 19), LINE);
+        if let Some(poster) = view.poster.as_ref() {
+            let factor = (f64::from(picture.w - 4) / f64::from(poster.w))
+                .min(f64::from(picture.h - 4) / f64::from(poster.h));
+            blit(
+                dc,
+                poster,
+                center(
+                    picture,
+                    (f64::from(poster.w) * factor) as i32,
+                    (f64::from(poster.h) * factor) as i32,
+                ),
+            );
+        } else {
+            label(
+                dc,
+                picture,
+                if view.poster_pending {
+                    "Готовим кадр записи…"
+                } else {
+                    "Кадр недоступен. Исходник можно открыть в плеере."
+                },
+                s(13),
+                false,
+                MUTED,
+                true,
+            );
+        }
+        let (buttons, bar) = self.preview_layout();
+        let a = bar.x + (bar.w as f64 * (view.clip.from / view.record.elapsed)) as i32;
+        let b = bar.x + (bar.w as f64 * (view.clip.to / view.record.elapsed)) as i32;
+        let middle = bar.y + bar.h / 2;
+        round(
+            dc,
+            Rect::new(bar.x, middle - s(2), bar.w, s(4)),
+            s(2),
+            LINE,
+            LINE,
+        );
+        if b > a {
+            round(
+                dc,
+                Rect::new(a, middle - s(2), b - a, s(4)),
+                s(2),
+                ACCENT,
+                ACCENT,
+            );
+        }
+        ui::thumb(dc, Point::new(a, middle), sf);
+        ui::thumb(dc, Point::new(b, middle), sf);
+        label(
+            dc,
+            r(24, 363, 598, 21),
+            &format!(
+                "{} — {}",
+                stamp(view.clip.from, true),
+                stamp(view.clip.to, true)
+            ),
+            s(12),
+            false,
+            MUTED,
+            false,
+        );
+        let profile = view.profile();
+        let meta = format!(
+            "{} × {} · {} FPS · {}",
+            profile.w,
+            profile.h,
+            profile.fps,
+            stamp(view.clip.duration(), true)
+        );
+        label(dc, r(377, 444, 247, 33), &meta, s(12), false, MUTED, true);
+        fill(dc, r(26, 490, 598, 1), LINE);
+        let status = if !view.status.is_empty() {
+            view.status.as_str()
+        } else {
+            view.record
+                .note
+                .as_deref()
+                .unwrap_or("Исходный MP4 уже сохранён")
+        };
+        label(
+            dc,
+            r(25, 552, 597, 30),
+            status,
+            s(12),
+            false,
+            if view.busy { ACCENT } else { MUTED },
+            false,
+        );
+        for button in buttons {
+            button.paint(dc, self.hover, sf);
+        }
+    }
+}
+
+fn stamp(time: f64, tenths: bool) -> String {
+    let n = (time.max(0.) * 10.).round() as u64;
+    let (minutes, seconds) = (n / 600, n / 10 % 60);
+    if tenths {
+        format!("{minutes:02}:{seconds:02}.{}", n % 10)
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection) {
+    let point = |p| sel.project_point(p);
+    let scale = sel.image_scale().0;
+    let width = |w: u32| (w as f32 * scale).round().max(1.) as i32;
+    match mark {
+        Mark::Pen(points, c, w) => {
+            for pair in points.windows(2) {
+                line(dc, point(pair[0]), point(pair[1]), *c, width(*w));
+            }
+        }
+        Mark::Arrow(a, b, c, w) => {
+            let (a, b) = (point(*a), point(*b));
+            line(dc, a, b, *c, width(*w));
+            let (x, y) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+            let length = x.hypot(y);
+            if length > 2.0 {
+                let (ux, uy) = (x / length, y / length);
+                let h = (length * 0.4).min((9 + *w * 2) as f64 * scale as f64);
+                for side in [-0.48, 0.48] {
+                    line(
+                        dc,
+                        b,
+                        Point::new(
+                            b.x + (-ux * h + uy * h * side) as i32,
+                            b.y + (-uy * h - ux * h * side) as i32,
+                        ),
+                        *c,
+                        width(*w),
+                    );
+                }
+            }
+        }
+        Mark::Box(r, c, w) => {
+            if r.w > 1 && r.h > 1 {
+                outline(dc, sel.project_rect(*r), *c, width(*w));
+            }
+        }
+        Mark::Blur(r, _) | Mark::Mask(r) => {
+            if r.w > 1 && r.h > 1 {
+                outline(dc, sel.project_rect(*r), ACCENT, 2);
+            }
+        }
+        Mark::BlurBrush(points, w, _) => {
+            if let Some(last) = points.last() {
+                let p = point(*last);
+                let r = width(*w) / 2;
+                unsafe {
+                    let pen = CreatePen(PS_SOLID, 1, color(ACCENT));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    Ellipse(dc, p.x - r, p.y - r, p.x + r, p.y + r);
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+            }
+        }
+        Mark::Text(..) => {}
+    }
+}
+
+fn tool_options(tool: Tool) -> bool {
+    matches!(
+        tool,
+        Tool::Pen | Tool::Arrow | Tool::Box | Tool::Blur | Tool::BlurBrush
+    )
+}
