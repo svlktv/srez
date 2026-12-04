@@ -7,6 +7,7 @@ on:
       - release-version
       - release-revision
       - scripts/test-install.ps1
+      - .github/workflows/release.yml
     tags:
       - v*
   workflow_dispatch:
@@ -53,6 +54,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
+          $installerPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
+          New-Item -Path $installerPolicy -Force | Out-Null
+          New-ItemProperty -Path $installerPolicy -Name DisableMSI -PropertyType DWord -Value 0 -Force | Out-Null
           $version = (Get-Content release-version -Raw).Trim()
           Copy-Item "dist/Srez-$version-x64.msi" 'scripts/current.msi'
           $baseline = gh release list --limit 10 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName'
