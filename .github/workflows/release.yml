@@ -5,34 +5,83 @@ on:
     branches: [main]
     paths:
       - release-version
+      - release-revision
     tags:
       - v*
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: srez-release
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends msitools wixl nasm
       - run: ./scripts/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: srez-windows
+          path: dist/
+          if-no-files-found: error
+  test-install:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: srez-windows
+          path: dist/
+      - name: Проверить установку в обычной учётной записи
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $version = (Get-Content release-version -Raw).Trim()
+          Copy-Item "dist/Srez-$version-x64.msi" 'scripts/current.msi'
+          $baseline = gh release list --limit 10 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName'
+          if ($LASTEXITCODE) { throw 'Could not list releases.' }
+          if ($baseline) {
+            gh release download $baseline --pattern 'Srez-*-x64.msi' --output 'scripts/previous.msi'
+            if ($LASTEXITCODE) { throw 'Could not download the installed-version test fixture.' }
+          }
+          ./scripts/test-install.ps1
+  publish:
+    needs: test-install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: srez-windows
+          path: dist/
       - name: Опубликовать выпуск
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="$(cat release-version)"
+          revision="$(cat release-revision)"
           tag="v$version"
+          setup="dist/SrezSetup-$version-x64.exe"
+          package="dist/Srez-$version-x64.msi"
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Релиз $tag уже опубликован"
+            published="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)"
+            if [[ "$published" == "$GITHUB_SHA" || "$GITHUB_REF_TYPE" == tag || "$revision" == 0 ]]; then
+              exit 0
+            fi
+            gh release upload "$tag" "$setup" "$package" --clobber
+            gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" --method PATCH -f sha="$GITHUB_SHA" -F force=true >/dev/null
             exit 0
           fi
-          gh release create "$tag" "dist/SrezSetup-$version-x64.exe" "dist/Srez-$version-x64.msi" \
+          gh release create "$tag" "$setup" "$package" \
             --target "$GITHUB_SHA" --title "Срез $version" --generate-notes --latest

@@ -270,9 +270,7 @@ fn apply_inner(digest: &str, pid: &OsStr) -> Result<(), String> {
         .to_str()
         .filter(|path| !path.contains(['"', '\r', '\n']))
         .ok_or("Установленная папка имеет неподдерживаемый путь.")?;
-    let properties = wide(format!(
-        "INSTALLFOLDER=\"{location}\" REINSTALL=ALL REINSTALLMODE=vomus REBOOT=ReallySuppress"
-    ));
+    let properties = wide(format!("INSTALLFOLDER=\"{location}\" REBOOT=ReallySuppress"));
     let status = unsafe {
         let mode = MsiSetInternalUI(2, null_mut());
         let result = MsiInstallProductW(wide(&package).as_ptr(), properties.as_ptr());

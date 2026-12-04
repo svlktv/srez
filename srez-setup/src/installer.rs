@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload/srez.msi"));
 const APP: &str = "Srez.exe";
-const PRODUCT: &str = "{3BB7DFB4-6700-42A5-911B-BAFEAC970BB2}";
+const PRODUCT: &str = include_str!("../payload/product-code.txt");
 
 #[derive(Clone)]
 pub struct Choices {
@@ -129,34 +129,35 @@ pub fn installed() -> Option<PathBuf> {
     path.join(APP).is_file().then_some(path)
 }
 
-pub fn needs_update() -> bool {
-    let mut buffer = [0_u16; 32];
-    let mut len = buffer.len() as u32;
-    let code = unsafe {
-        MsiGetProductInfoW(
-            wide(PRODUCT).as_ptr(),
-            wide("VersionString").as_ptr(),
-            buffer.as_mut_ptr(),
-            &mut len,
-        )
-    };
-    code == ERROR_SUCCESS
-        && matches!(
-            String::from_utf16_lossy(&buffer[..len as usize]).as_str(),
-            "0.1.0" | "0.1.1"
-        )
+pub fn needs_update(folder: &Path) -> bool {
+    let version = package_version();
+    application_version(&app_path(folder))
+        .is_none_or(|installed| installed < version || (installed == version && !package_installed()))
 }
 
-fn application_is_current(file: &Path) -> bool {
+fn package_version() -> [u32; 3] {
+    [
+        env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_PATCH").parse().unwrap(),
+    ]
+}
+
+fn package_installed() -> bool {
+    const INSTALLSTATE_DEFAULT: i32 = 5;
+    unsafe { MsiQueryProductStateW(wide(PRODUCT.trim()).as_ptr()) == INSTALLSTATE_DEFAULT }
+}
+
+fn application_version(file: &Path) -> Option<[u32; 3]> {
     unsafe {
         let path = wide(file);
         let size = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
         if size == 0 {
-            return false;
+            return None;
         }
         let mut bytes = vec![0_u8; size as usize];
         if GetFileVersionInfoW(path.as_ptr(), 0, size, bytes.as_mut_ptr().cast()) == 0 {
-            return false;
+            return None;
         }
         let mut info = null_mut();
         let mut length = 0;
@@ -169,12 +170,14 @@ fn application_is_current(file: &Path) -> bool {
             || length < std::mem::size_of::<VS_FIXEDFILEINFO>() as u32
             || info.is_null()
         {
-            return false;
+            return None;
         }
         let info = std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>());
-        info.dwSignature == 0xfeef04bd
-            && info.dwFileVersionMS == 1
-            && info.dwFileVersionLS == 0x0002_0000
+        (info.dwSignature == 0xfeef04bd).then_some([
+            info.dwFileVersionMS >> 16,
+            info.dwFileVersionMS & 0xffff,
+            info.dwFileVersionLS >> 16,
+        ])
     }
 }
 
@@ -238,9 +241,7 @@ pub fn install(choices: &Choices) -> Result<Option<String>, Failure> {
     };
     let autorun = u8::from(choices.startup);
     let properties = if choices.updating {
-        wide(format!(
-            "INSTALLFOLDER=\"{folder}\" REINSTALL=ALL REINSTALLMODE=vomus REBOOT=ReallySuppress"
-        ))
+        wide(format!("INSTALLFOLDER=\"{folder}\" REBOOT=ReallySuppress"))
     } else {
         wide(format!(
             "INSTALLFOLDER=\"{folder}\" ADDLOCAL={features} SREZAUTORUN={autorun} REBOOT=ReallySuppress"
@@ -256,7 +257,9 @@ pub fn install(choices: &Choices) -> Result<Option<String>, Failure> {
     };
     let _ = fs::remove_file(package);
     if status == ERROR_SUCCESS || status == 3010 {
-        if application_is_current(&app_path(&choices.folder)) {
+        if package_installed()
+            && application_version(&app_path(&choices.folder)) == Some(package_version())
+        {
             let _ = fs::remove_dir_all(job);
             let mut note = (status == 3010)
                 .then(|| "Windows рекомендует перезапуск, чтобы завершить установку.".to_owned());
@@ -356,12 +359,7 @@ fn srez_is_running() -> bool {
 
 #[link(name = "msi")]
 unsafe extern "system" {
-    fn MsiGetProductInfoW(
-        product: *const u16,
-        property: *const u16,
-        value: *mut u16,
-        size: *mut u32,
-    ) -> u32;
+    fn MsiQueryProductStateW(product: *const u16) -> i32;
     fn MsiInstallProductW(package: *const u16, properties: *const u16) -> u32;
     fn MsiSetInternalUI(level: u32, owner: *mut HWND) -> u32;
     fn MsiEnableLogW(mode: u32, file: *const u16, flags: u32) -> u32;

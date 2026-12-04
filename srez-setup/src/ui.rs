@@ -106,7 +106,7 @@ pub fn run() {
         set_corner_region(window, w, h);
         let mut choices = Choices::default();
         let screen = match installer::installed() {
-            Some(folder) if installer::needs_update() => {
+            Some(folder) if installer::needs_update(&folder) => {
                 choices.updating = true;
                 choices.folder = folder;
                 Screen::Options
