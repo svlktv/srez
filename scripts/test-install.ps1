@@ -42,15 +42,16 @@ $windowsInstaller = New-Object -ComObject WindowsInstaller.Installer
 function Get-ProductCode($Package) {
     $database = $windowsInstaller.OpenDatabase($Package, 0)
     $view = $database.OpenView('SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''')
-    $view.Execute()
+    [void]$view.Execute()
     $record = $view.Fetch()
     $product = $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
-    $view.Close()
+    [void]$view.Close()
+    if ($product -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { throw 'MSI ProductCode is invalid.' }
     return $product
 }
 
-function Get-ProductState($Product) {
-    $windowsInstaller.GetType().InvokeMember('ProductState', 'GetProperty', $null, $windowsInstaller, @($Product))
+function Get-ProductState([string]$Product) {
+    [SrezTestInstaller]::MsiQueryProductStateW($Product)
 }
 
 function Get-Sha256($Path) {
@@ -86,6 +87,14 @@ $previous = Join-Path $directory 'previous.msi'
 $currentProduct = Get-ProductCode $current
 $previousProduct = if (Test-Path $previous) { Get-ProductCode $previous }
 New-Item -ItemType Directory -Force $desktop, $programs, $env:TEMP, (Split-Path $settings) | Out-Null
+Add-Type @'
+using System.Runtime.InteropServices;
+public static class SrezTestInstaller
+{
+    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern int MsiQueryProductStateW(string product);
+}
+'@
 Set-Content $settings '{"remember_last_mode":true}'
 $settingsHash = Get-Sha256 $settings
 $fresh = Join-Path $localData 'Srez fresh install'
