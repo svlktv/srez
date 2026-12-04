@@ -1,0 +1,38 @@
+name: Выпуск для Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - release-version
+    tags:
+      - v*
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: srez-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends msitools wixl nasm
+      - run: ./scripts/build-release.sh
+      - name: Опубликовать выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(cat release-version)"
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Релиз $tag уже опубликован"
+            exit 0
+          fi
+          gh release create "$tag" "dist/SrezSetup-$version-x64.exe" "dist/Srez-$version-x64.msi" \
+            --target "$GITHUB_SHA" --title "Срез $version" --generate-notes --latest
