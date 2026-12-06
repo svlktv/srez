@@ -69,7 +69,7 @@ impl App {
                     item(32, 8, 32, 38),
                     Action::MoveRegion,
                     "",
-                    Some(Icon::Grip),
+                    Some(Icon::MoveRegion),
                     if sel.move_region {
                         Style::Active
                     } else {

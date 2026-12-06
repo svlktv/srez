@@ -47,6 +47,7 @@ pub enum Icon {
     Sound,
     Stop,
     Grip,
+    MoveRegion,
     Plus,
     Palette,
     Minus,
@@ -401,6 +402,14 @@ pub fn draw_icon(dc: HDC, icon: Icon, r: Rect, ink: Color, background: Color) {
             for (x, y) in [(9, 7), (15, 7), (9, 12), (15, 12), (9, 17), (15, 17)] {
                 dot(&mut canvas, x, y);
             }
+        }
+        Icon::MoveRegion => {
+            mark(&mut canvas, &[(12., 3.5), (12., 20.5)]);
+            mark(&mut canvas, &[(3.5, 12.), (20.5, 12.)]);
+            mark(&mut canvas, &[(8.5, 7.), (12., 3.5), (15.5, 7.)]);
+            mark(&mut canvas, &[(8.5, 17.), (12., 20.5), (15.5, 17.)]);
+            mark(&mut canvas, &[(7., 8.5), (3.5, 12.), (7., 15.5)]);
+            mark(&mut canvas, &[(17., 8.5), (20.5, 12.), (17., 15.5)]);
         }
     }
     blit(dc, &frame_from_rgba(canvas.finish()), r);
