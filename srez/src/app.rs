@@ -4,11 +4,12 @@ use self::pins::Pin;
 mod hotkey;
 mod views;
 
-use crate::capture::{self, Color, Frame, Mark, Point, Rect};
+use crate::capture::{self, Color, Frame, LiveBlur, Mark, Point, Rect, RegionHandle};
 use crate::config::{Config, Hotkey, Mode, Quality};
 use crate::export::{Clip, Format, Profile};
 use crate::native::*;
 use crate::palette::{self, Picker, Surface};
+use crate::scroll::{Append, ScrollStack};
 use crate::ui::{self, Action, Tool};
 use crate::updates;
 use crate::video::{self, Event, Recording};
@@ -58,6 +59,9 @@ struct Selection {
     mode: Mode,
     target: Rect,
     anchor: Option<Point>,
+    region_drag: Option<RegionDrag>,
+    move_region: bool,
+    live_blur: Option<LiveBlur>,
     drag_monitor: Rect,
     pixels: Option<Frame>,
     edits: Vec<Mark>,
@@ -76,15 +80,27 @@ struct Selection {
     sound: bool,
     hover: Point,
 }
+#[derive(Clone, Copy)]
+struct RegionDrag {
+    region: Rect,
+    pointer: Point,
+    handle: RegionHandle,
+}
+
 impl Selection {
     fn editing(&self) -> bool {
         self.mode == Mode::Edit && self.pixels.is_some()
     }
-    fn video_ready(&self) -> bool {
-        self.mode == Mode::Video
-            && self.target.w >= 16
-            && self.target.h >= 16
+    fn area_ready(&self) -> bool {
+        let minimum = match self.mode {
+            Mode::Video => (16, 16),
+            Mode::Scroll => (32, 64),
+            _ => return false,
+        };
+        self.target.w >= minimum.0
+            && self.target.h >= minimum.1
             && self.anchor.is_none()
+            && self.region_drag.is_none()
     }
     fn set_mode(&mut self, mode: Mode) {
         if self.mode == mode {
@@ -96,8 +112,62 @@ impl Selection {
         self.rendered = None;
         self.edits.clear();
         self.drawing = None;
+        self.live_blur = None;
+        self.region_drag = None;
+        self.move_region = false;
         self.blur_selection = None;
     }
+    fn frame_bounds(&self) -> Rect {
+        if self.mode == Mode::Video {
+            self.drag_monitor
+        } else {
+            self.shot.bounds()
+        }
+    }
+
+    fn region_handle(&self, p: Point, space: bool) -> Option<RegionHandle> {
+        if self.pin_target.is_some()
+            || self.anchor.is_some()
+            || self.target.w < 2
+            || self.target.h < 2
+            || !(self.editing() || matches!(self.mode, Mode::Video | Mode::Scroll))
+        {
+            return None;
+        }
+        let r = self.target;
+        let edge = ui::scale(self.scale, 7).min(r.w / 3).min(r.h / 3).max(1);
+        for (x, left) in [(r.x, true), (r.right(), false)] {
+            for (y, top) in [(r.y, true), (r.bottom(), false)] {
+                if (p.x - x).abs() <= edge && (p.y - y).abs() <= edge {
+                    return Some(RegionHandle::Corner { left, top });
+                }
+            }
+        }
+        let border = r.inset(-edge).contains(p) && !r.inset(edge).contains(p);
+        (border
+            || (r.contains(p)
+                && (matches!(self.mode, Mode::Video | Mode::Scroll) || self.move_region || space)))
+            .then_some(RegionHandle::Move)
+    }
+
+    fn commit_region(&mut self, original: Rect) {
+        if self.editing() && original != self.target {
+            for mark in &mut self.edits {
+                mark.translate(original.x - self.target.x, original.y - self.target.y);
+            }
+            self.pixels = Some(self.shot.crop(self.target));
+            self.render();
+        }
+    }
+
+    fn begin_live_blur(&mut self, point: Point) {
+        if let Some(frame) = &self.rendered {
+            let mut blur = LiveBlur::new(frame);
+            blur.segment(frame, point, point, self.blur_width, self.blur);
+            self.live_blur = Some(blur);
+        }
+    }
+
     fn render(&mut self) {
         let Some(mut out) = self.pixels.clone() else {
             return;
@@ -257,6 +327,12 @@ struct Rec {
     started: Option<Instant>,
     stopping: bool,
 }
+struct ScrollCapture {
+    region: Rect,
+    frames: ScrollStack,
+    status: &'static str,
+}
+
 struct App {
     service: HWND,
     overlay: HWND,
@@ -279,9 +355,11 @@ struct App {
     listen: Option<bool>,
     hook_ok: bool,
     settings_status: String,
+    snipping_status: crate::snipping::Status,
     selection: Option<Selection>,
     input: Option<Input>,
     record: Option<Rec>,
+    scroll: Option<ScrollCapture>,
     preview: Option<Preview>,
     pins: HashMap<isize, Pin>,
     last: Option<Rc<Frame>>,
@@ -364,9 +442,11 @@ pub fn run() {
             listen: None,
             hook_ok: hotkey::start(service),
             settings_status: update_error,
+            snipping_status: crate::snipping::status(),
             selection: None,
             input: None,
             record: None,
+            scroll: None,
             preview: None,
             pins: HashMap::new(),
             last: None,
@@ -694,7 +774,11 @@ impl App {
                 if hwnd == self.overlay {
                     self.close_capture();
                 } else if hwnd == self.recorder {
-                    self.stop_recording();
+                    if self.scroll.is_some() {
+                        self.cancel_scroll();
+                    } else {
+                        self.stop_recording();
+                    }
                 } else if hwnd == self.settings {
                     self.cancel_remap();
                     hide(hwnd);
@@ -726,6 +810,10 @@ impl App {
             WM_CAPTURECHANGED if hwnd == self.overlay => {
                 if let Some(sel) = self.selection.as_mut() {
                     sel.drawing = None;
+                    sel.live_blur = None;
+                    if let Some(drag) = sel.region_drag.take() {
+                        sel.target = drag.region;
+                    }
                     sel.anchor = None;
                     sel.slider_drag = None;
                     sel.toolbar_drag = None;
@@ -977,6 +1065,7 @@ impl App {
     }
 
     fn show_settings(&mut self) {
+        self.snipping_status = crate::snipping::status();
         let (monitor, _, work) = monitor(cursor());
         use crate::settings::{HEIGHT, WIDTH};
         self.settings_scale = fitting_scale(monitor_scale(monitor), work, WIDTH, HEIGHT);
@@ -994,6 +1083,10 @@ impl App {
     }
 
     fn show_capture(&mut self) {
+        if self.scroll.is_some() {
+            self.append_scroll();
+            return;
+        }
         if self.record.is_some() {
             self.stop_recording();
             return;
@@ -1025,6 +1118,9 @@ impl App {
             mode,
             target: Rect::default(),
             anchor: None,
+            region_drag: None,
+            move_region: false,
+            live_blur: None,
             drag_monitor: Rect::default(),
             pixels: None,
             edits: Vec::new(),
@@ -1043,35 +1139,11 @@ impl App {
             sound: self.config.sound,
             hover: p.offset_for(desk),
         });
-        self.overlay_style(mode);
         place(self.overlay, desk, true);
         foreground(self.overlay);
         self.overlay_cursor(p.offset_for(desk));
     }
 
-    fn overlay_style(&self, mode: Mode) {
-        unsafe {
-            let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-            let extended = base
-                | if mode == Mode::Video {
-                    WS_EX_LAYERED
-                } else {
-                    0
-                };
-            let current = GetWindowLongPtrW(self.overlay, GWL_EXSTYLE) as u32;
-            if current != extended {
-                SetWindowLongPtrW(self.overlay, GWL_EXSTYLE, extended as isize);
-                if mode == Mode::Video {
-                    SetLayeredWindowAttributes(
-                        self.overlay,
-                        color((1, 2, 3)),
-                        160,
-                        LWA_ALPHA | LWA_COLORKEY,
-                    );
-                }
-            }
-        }
-    }
     fn overlay_cursor(&self, p: Point) {
         let Some(selection) = self.selection.as_ref() else {
             return;
@@ -1083,6 +1155,12 @@ impl App {
             IDC_SIZEALL
         } else if selection.drawing.is_none() && panel.contains(p) {
             IDC_ARROW
+        } else if let Some(drag) = selection.region_drag {
+            region_cursor(drag.handle)
+        } else if selection.drawing.is_none() {
+            selection
+                .region_handle(p, unsafe { GetKeyState(VK_SPACE as i32) < 0 })
+                .map_or(IDC_CROSS, region_cursor)
         } else {
             IDC_CROSS
         };
@@ -1116,7 +1194,6 @@ impl App {
         }
         self.config.last_mode = mode;
         self.persist();
-        self.overlay_style(mode);
         invalidate(self.overlay);
     }
 
@@ -1172,6 +1249,17 @@ impl App {
                 return;
             }
             let selection = self.selection.as_mut().unwrap();
+            if let Some(handle) =
+                selection.region_handle(p, unsafe { GetKeyState(VK_SPACE as i32) < 0 })
+            {
+                selection.region_drag = Some(RegionDrag {
+                    region: selection.target,
+                    pointer: p,
+                    handle,
+                });
+                unsafe { SetCapture(hwnd) };
+                return;
+            }
             if selection.editing() {
                 if !selection.target.contains(p) {
                     return;
@@ -1204,6 +1292,7 @@ impl App {
                     Tool::Box => Mark::Box(area, color, selection.stroke_width),
                     Tool::Blur => Mark::Blur(area, selection.blur),
                     Tool::BlurBrush => {
+                        selection.begin_live_blur(local);
                         Mark::BlurBrush(vec![local], selection.blur_width, selection.blur)
                     }
                     Tool::Mask => Mark::Mask(area),
@@ -1241,6 +1330,7 @@ impl App {
                     Control::Cursor => Action::Cursor,
                     Control::Autorun => Action::Autorun,
                     Control::Snipping => Action::NativeSnipping,
+                    Control::SnippingShortcut => Action::SnippingShortcut,
                     Control::Update => Action::Update,
                 };
                 self.act(action, p);
@@ -1318,6 +1408,22 @@ impl App {
             let was = sel.hover;
             let old = sel.target;
             sel.hover = p;
+            if let Some(drag) = sel.region_drag {
+                sel.target = capture::adjust_region(
+                    drag.region,
+                    drag.handle,
+                    p.x - drag.pointer.x,
+                    p.y - drag.pointer.y,
+                    sel.frame_bounds(),
+                );
+                if old != sel.target {
+                    let damaged = cover(old, sel.target).inset(-ui::scale(sel.scale, 32));
+                    let new_panel = self.overlay_position(self.selection.as_ref().unwrap()).0;
+                    invalidate_area(hwnd, damaged);
+                    invalidate_area(hwnd, cover(panel, new_panel).inset(-ui::scale(sf, 39)));
+                }
+                return;
+            }
             if let Some(offset) = sel.toolbar_drag {
                 let (_, screen, _) = monitor(Point::new(p.x + sel.desk.x, p.y + sel.desk.y));
                 sel.toolbar_position = Some((
@@ -1334,11 +1440,7 @@ impl App {
                 return;
             }
             if let Some(anchor) = sel.anchor {
-                let viewport = if sel.mode == Mode::Video {
-                    sel.drag_monitor
-                } else {
-                    sel.shot.bounds()
-                };
+                let viewport = sel.frame_bounds();
                 sel.target = Rect::between(anchor, p).intersect(viewport);
                 let damaged = cover(old, sel.target).inset(-ui::scale(sel.scale, 35));
                 unsafe {
@@ -1348,9 +1450,31 @@ impl App {
             } else {
                 let local = sel.pixels.as_ref().map(|_| sel.edit_point(p));
                 if let (Some(mark), Some(point)) = (sel.drawing.as_mut(), local) {
-                    let before = mark_bounds(mark);
+                    let previous = match mark {
+                        Mark::BlurBrush(points, width, _) => {
+                            points.last().map(|&last| (last, *width))
+                        }
+                        _ => None,
+                    };
+                    let before = if previous.is_some() {
+                        Rect::default()
+                    } else {
+                        mark_bounds(mark)
+                    };
                     match mark {
-                        Mark::Pen(points, _, _) | Mark::BlurBrush(points, _, _) => {
+                        Mark::BlurBrush(points, width, radius) => {
+                            if let Some(&previous) =
+                                points.last().filter(|&&previous| previous != point)
+                            {
+                                if let (Some(blur), Some(base)) =
+                                    (&mut sel.live_blur, &sel.rendered)
+                                {
+                                    blur.segment(base, previous, point, *width, *radius);
+                                }
+                                points.push(point);
+                            }
+                        }
+                        Mark::Pen(points, _, _) => {
                             if points.last() != Some(&point) {
                                 points.push(point);
                             }
@@ -1361,7 +1485,10 @@ impl App {
                         }
                         Mark::Text(..) => {}
                     }
-                    let after = mark_bounds(mark);
+                    let after = previous.map_or_else(
+                        || mark_bounds(mark),
+                        |(last, width)| capture::stroke_bounds(&[last, point], width),
+                    );
                     invalidate_area(hwnd, sel.project_rect(cover(before, after)).inset(-20));
                 }
                 if panel.contains(was) || panel.contains(p) {
@@ -1421,7 +1548,8 @@ impl App {
         let Some(sel) = self.selection.as_ref() else {
             return;
         };
-        if sel.anchor.is_some()
+        if sel.region_drag.is_some()
+            || sel.anchor.is_some()
             || sel.drawing.is_some()
             || sel.slider_drag.is_some()
             || sel.toolbar_drag.is_some()
@@ -1432,6 +1560,11 @@ impl App {
             }
         }
         let sel = self.selection.as_mut().unwrap();
+        if let Some(drag) = sel.region_drag.take() {
+            sel.commit_region(drag.region);
+            invalidate(hwnd);
+            return;
+        }
         if sel.toolbar_drag.take().is_some() {
             invalidate(hwnd);
             return;
@@ -1454,7 +1587,11 @@ impl App {
             if sel.tool == Tool::Blur {
                 sel.blur_selection = Some(sel.edits.len() - 1);
             }
-            sel.render();
+            if let Some(blur) = sel.live_blur.take() {
+                sel.rendered = Some(blur.frame);
+            } else {
+                sel.render();
+            }
             invalidate(hwnd);
             return;
         }
@@ -1477,15 +1614,45 @@ impl App {
                 sel.render();
                 invalidate(hwnd);
             }
-            Mode::Video => invalidate(hwnd),
+            Mode::Video | Mode::Scroll => invalidate(hwnd),
         }
     }
 
     fn act(&mut self, action: Action, p: Point) {
         match action {
+            Action::MoveRegion => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.move_region = !sel.move_region;
+                    sel.blur_selection = None;
+                }
+                invalidate(self.overlay);
+            }
+            Action::ResetRegion => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.target = Rect::default();
+                }
+                invalidate(self.overlay);
+            }
+            Action::FullMonitor => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.drag_monitor = if sel.target.w >= 2 {
+                        sel.drag_monitor
+                    } else {
+                        sel.toolbar_position
+                            .map_or(sel.panel_monitor, |(_, screen)| screen)
+                    };
+                    sel.target = sel.drag_monitor;
+                }
+                invalidate(self.overlay);
+            }
             Action::Shot => self.set_mode(Mode::Shot),
             Action::Edit => self.set_mode(Mode::Edit),
             Action::Video => self.set_mode(Mode::Video),
+            Action::Scroll => self.set_mode(Mode::Scroll),
+            Action::BeginScroll => self.begin_scroll(),
+            Action::AppendScroll => self.append_scroll(),
+            Action::FinishScroll => self.finish_scroll(),
+            Action::CancelScroll => self.cancel_scroll(),
             Action::Close => {
                 if self.selection.is_some() {
                     self.close_capture();
@@ -1502,6 +1669,7 @@ impl App {
             Action::Tool(tool) => {
                 if let Some(sel) = self.selection.as_mut() {
                     sel.tool = tool;
+                    sel.move_region = false;
                     if tool != Tool::Blur {
                         sel.blur_selection = None;
                     }
@@ -1603,7 +1771,8 @@ impl App {
                 self.config.default_mode = match self.config.default_mode {
                     Mode::Shot => Mode::Edit,
                     Mode::Edit => Mode::Video,
-                    Mode::Video => Mode::Shot,
+                    Mode::Video => Mode::Scroll,
+                    Mode::Scroll => Mode::Shot,
                 };
                 self.persist();
                 invalidate(self.settings);
@@ -1622,9 +1791,17 @@ impl App {
                 self.config.cursor = !self.config.cursor;
                 self.persist();
                 invalidate(self.settings);
+                invalidate(self.overlay);
             }
             Action::Autorun => self.toggle_autorun(),
             Action::NativeSnipping => self.toggle_native_snipping(),
+            Action::SnippingShortcut => {
+                self.cancel_remap();
+                self.settings_status = self
+                    .toggle_snipping_shortcut()
+                    .unwrap_or_else(|error| error);
+                invalidate(self.settings);
+            }
             Action::Update => self.manual_update(),
             Action::Mp4 | Action::Gif => {
                 if let Some(view) = self.preview.as_mut().filter(|v| !v.busy) {
@@ -1694,6 +1871,47 @@ impl App {
         }
         if hwnd == self.overlay {
             if key == VK_ESCAPE {
+                if let Some(sel) = self.selection.as_mut() {
+                    if let Some(drag) = sel.region_drag.take() {
+                        sel.target = drag.region;
+                        unsafe { ReleaseCapture() };
+                        invalidate(hwnd);
+                        return true;
+                    }
+                }
+            }
+            if let Some(sel) = self.selection.as_mut().filter(|sel| {
+                (sel.area_ready() || (sel.editing() && sel.move_region))
+                    && sel.region_drag.is_none()
+                    && sel.drawing.is_none()
+            }) {
+                let step = if unsafe { GetKeyState(VK_SHIFT as i32) < 0 } {
+                    10
+                } else {
+                    1
+                };
+                let delta = match key {
+                    VK_LEFT => Some((-step, 0)),
+                    VK_RIGHT => Some((step, 0)),
+                    VK_UP => Some((0, -step)),
+                    VK_DOWN => Some((0, step)),
+                    _ => None,
+                };
+                if let Some((x, y)) = delta {
+                    let original = sel.target;
+                    sel.target = capture::adjust_region(
+                        original,
+                        RegionHandle::Move,
+                        x,
+                        y,
+                        sel.frame_bounds(),
+                    );
+                    sel.commit_region(original);
+                    invalidate(hwnd);
+                    return true;
+                }
+            }
+            if key == VK_ESCAPE {
                 self.close_capture();
                 return true;
             }
@@ -1710,8 +1928,16 @@ impl App {
                     return true;
                 }
             }
-            if key == VK_RETURN && self.selection.as_ref().is_some_and(Selection::video_ready) {
-                self.start_recording();
+            if key == VK_RETURN && self.selection.as_ref().is_some_and(Selection::area_ready) {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|sel| sel.mode == Mode::Scroll)
+                {
+                    self.begin_scroll();
+                } else {
+                    self.start_recording();
+                }
                 return true;
             }
         }
@@ -1919,62 +2145,62 @@ impl App {
     }
 
     fn toggle_native_snipping(&mut self) {
+        use crate::snipping::{self, Effect, Status};
         self.cancel_remap();
-        self.settings_status = self.apply_native_snipping().unwrap_or_else(|error| error);
+        let restore = snipping::status() == Status::Blocked;
+        let result = if restore {
+            snipping::restore()
+        } else {
+            snipping::disable()
+        };
+        self.snipping_status = snipping::status();
+        self.settings_status = match (restore, result) {
+            (_, Ok(Effect::External)) => {
+                "Действующая политика Windows управляет запуском «Ножниц».".into()
+            }
+            (true, Ok(_)) => "Запрет Среза снят. Назначение хоткея сохранено.".into(),
+            (false, Ok(Effect::Policy)) => {
+                "Запрет запуска включён для текущей учётной записи.".into()
+            }
+            (false, Ok(Effect::Shortcut)) => {
+                "Системный запрет доступен в поддерживаемых редакциях Windows при установке Среза."
+                    .into()
+            }
+            (false, Ok(Effect::Restricted)) => {
+                "Windows отказала в изменении политики запуска.".into()
+            }
+            (_, Err(error)) => format!("Не удалось изменить запрет запуска. {error}"),
+        };
         invalidate(self.settings);
     }
 
-    fn apply_native_snipping(&mut self) -> Result<String, String> {
-        use crate::snipping::{self, Effect};
+    fn toggle_snipping_shortcut(&mut self) -> Result<String, String> {
         let take = !self.config.take_snipping_shortcut;
         if take && !self.hook_ok {
             return Err("Срез не смог подключить системный хоткей.".into());
         }
+        let previous = self.capture_hotkey;
         self.config.take_snipping_shortcut = take;
+        if let Err(error) = self.register_primary(self.config.capture_binding()) {
+            self.config.take_snipping_shortcut = !take;
+            if let Some(key) = previous {
+                let _ = self.register_primary(key);
+            }
+            return Err(error);
+        }
         if let Err(error) = self.config.save(&self.config_path) {
             self.config.take_snipping_shortcut = !take;
+            if let Some(key) = previous {
+                let _ = self.register_primary(key);
+            }
             return Err(format!("Не удалось сохранить настройку. {error}"));
         }
-        let effect = if take {
-            snipping::disable()
-        } else {
-            snipping::restore()
-        };
-        if !take && effect.is_err() {
-            self.config.take_snipping_shortcut = true;
-            let _ = self.config.save(&self.config_path);
-            return Err("Не удалось восстановить «Ножницы». Проверь разрешения Windows.".into());
-        }
         self.sync_snipping_hook();
-        if let Err(error) = self.register_primary(self.config.capture_binding()) {
-            if !take && self.capture_hotkey == Some(Hotkey::CAPTURE) {
-                self.capture_hotkey = None;
-            }
-            self.tray(NIM_MODIFY);
-            return Err(format!("{error} Захват доступен из трея."));
-        }
         self.tray(NIM_MODIFY);
-        Ok(match (take, effect) {
-            (true, Ok(Effect::Policy)) => {
-                "Штатные «Ножницы» отключены. Win + Shift + S открывает Срез.".into()
-            }
-            (true, Ok(Effect::Shortcut)) => {
-                "Win + Shift + S открывает Срез. «Ножницы» доступны из «Пуска».".into()
-            }
-            (true, Ok(Effect::Restricted)) => {
-                "Хоткей назначен Срезу. Windows запретила системное отключение «Ножниц».".into()
-            }
-            (true, Ok(Effect::External)) => {
-                "Хоткей передан Срезу. Действующая политика Windows сохранена.".into()
-            }
-            (false, Ok(Effect::External)) => {
-                "Хоткей возвращён Windows. «Ножницы» ограничены действующей политикой.".into()
-            }
-            (false, Ok(_)) => "Win + Shift + S снова у штатных «Ножниц».".into(),
-            (true, Err(_)) => "Хоткей передан Срезу. Системный запрет применить не удалось.".into(),
-            (false, Err(_)) => {
-                unreachable!("restore errors are handled before moving the shortcut")
-            }
+        Ok(if take {
+            "Win + Shift + S передано Срезу.".into()
+        } else {
+            "Win + Shift + S возвращено Windows.".into()
         })
     }
 
@@ -2064,6 +2290,13 @@ fn cover(a: Rect, b: Rect) -> Rect {
         a.bottom().max(b.bottom()) - y,
     )
 }
+fn region_cursor(handle: RegionHandle) -> windows_sys::core::PCWSTR {
+    match handle {
+        RegionHandle::Move => IDC_SIZEALL,
+        RegionHandle::Corner { left, top } if left == top => IDC_SIZENWSE,
+        RegionHandle::Corner { .. } => IDC_SIZENESW,
+    }
+}
 fn mark_bounds(mark: &Mark) -> Rect {
     match mark {
         Mark::Arrow(a, b, _, width) => capture::stroke_bounds(&[*a, *b], *width).inset(-14),
@@ -2101,12 +2334,82 @@ fn timeline_at(bar: Rect, p: Point) -> f64 {
 }
 
 impl App {
+    fn begin_scroll(&mut self) {
+        let Some(sel) = self
+            .selection
+            .as_ref()
+            .filter(|sel| sel.mode == Mode::Scroll && sel.area_ready())
+        else {
+            return;
+        };
+        let region = sel.target.offset(sel.desk.x, sel.desk.y);
+        let (handle, _, work) =
+            monitor(Point::new(region.x + region.w / 2, region.y + region.h / 2));
+        self.bar_scale = fitting_scale(monitor_scale(handle), work, 460, 92);
+        let size = |n| ui::scale(self.bar_scale, n);
+        let (w, h) = (size(460), size(92));
+        let margin = size(10);
+        let x = (region.x + (region.w - w) / 2).clamp(work.x, (work.right() - w).max(work.x));
+        let y = if region.y >= work.y + h + margin {
+            region.y - h - margin
+        } else if region.bottom() + h + margin <= work.bottom() {
+            region.bottom() + margin
+        } else {
+            work.y
+        };
+        self.close_capture();
+        unsafe { DwmFlushForCapture() };
+        let Some(frame) = grab(region) else {
+            self.notice("Не удалось снять первую часть длинного снимка.");
+            return;
+        };
+        self.scroll = Some(ScrollCapture {
+            region,
+            frames: ScrollStack::new(frame),
+            status: "Прокрути вниз, оставив часть предыдущего кадра.",
+        });
+        place(self.recorder, Rect::new(x, y, w, h), true);
+    }
+
+    fn append_scroll(&mut self) {
+        let Some(scroll) = self.scroll.as_mut() else {
+            return;
+        };
+        let bar = window_area(self.recorder);
+        hide(self.recorder);
+        unsafe { DwmFlushForCapture() };
+        scroll.status = match grab(scroll.region).map(|frame| scroll.frames.push(frame)) {
+            Some(Append::Added) => "Добавлено. Прокрути дальше или скопируй снимок.",
+            Some(Append::Same) => "Кадр тот же. Прокрути содержимое вниз.",
+            Some(Append::NoOverlap) => "Сдвиг не совпал. Вернись чуть выше и попробуй снова.",
+            Some(Append::Limit) => "Достигнут предел размера. Можно скопировать снимок.",
+            None => "Не удалось получить кадр.",
+        };
+        place(self.recorder, bar, true);
+    }
+
+    fn finish_scroll(&mut self) {
+        if let Some(scroll) = self.scroll.take() {
+            hide(self.recorder);
+            self.finish_image(scroll.frames.finish());
+        }
+    }
+
+    fn cancel_scroll(&mut self) {
+        self.scroll = None;
+        hide(self.recorder);
+    }
+
     fn start_recording(&mut self) {
         if self.preview.as_ref().is_some_and(|v| v.busy) {
             self.notice("Дождись завершения текущего экспорта.");
             return;
         }
-        let Some(sel) = self.selection.as_ref().filter(|s| s.video_ready()) else {
+        let Some(sel) = self
+            .selection
+            .as_ref()
+            .filter(|s| s.mode == Mode::Video && s.area_ready())
+        else {
             return;
         };
         if video::ffmpeg().is_none() {
@@ -2399,6 +2702,7 @@ impl App {
             return;
         };
         if self.record.is_some()
+            || self.scroll.is_some()
             || self.selection.is_some()
             || self.preview.as_ref().is_some_and(|v| v.busy)
         {

@@ -18,6 +18,47 @@ pub enum Effect {
     Restricted,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Available,
+    Blocked,
+    Managed,
+    Unsupported,
+    Unreadable,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Запрет запуска не задан",
+            Self::Blocked => "Запуск запрещён настройкой Среза",
+            Self::Managed => "Запуск контролирует политика Windows",
+            Self::Unsupported => "Системный запрет здесь недоступен",
+            Self::Unreadable => "Не удалось проверить политику Windows",
+        }
+    }
+}
+
+pub fn status() -> Status {
+    let read = || -> io::Result<Status> {
+        let own = value(HKEY_CURRENT_USER, OWNER, MARKER)? == Some(1);
+        let user = value(HKEY_CURRENT_USER, POLICY, VALUE)?;
+        let machine = value(HKEY_LOCAL_MACHINE, POLICY, VALUE)?;
+        Ok(
+            if machine.is_some() || (user.is_some() && !(own && user == Some(1))) {
+                Status::Managed
+            } else if own && user == Some(1) {
+                Status::Blocked
+            } else if supported_edition() && installed() {
+                Status::Available
+            } else {
+                Status::Unsupported
+            },
+        )
+    };
+    read().unwrap_or(Status::Unreadable)
+}
+
 pub fn disable() -> io::Result<Effect> {
     if !supported_edition() || !installed() {
         return Ok(Effect::Shortcut);

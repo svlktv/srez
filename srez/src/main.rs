@@ -11,6 +11,7 @@ mod export;
 #[cfg(windows)]
 mod native;
 mod palette;
+mod scroll;
 mod settings;
 #[cfg(windows)]
 mod snipping;

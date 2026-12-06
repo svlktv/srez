@@ -6,16 +6,18 @@ use windows_sys::Win32::Graphics::Gdi::HDC;
 impl App {
     pub(super) fn overlay_position(&self, sel: &Selection) -> (Rect, Rect, f32) {
         let width = if sel.editing() {
-            630
+            664
         } else if sel.mode == Mode::Video {
-            534
+            550
         } else {
-            340
+            454
         };
         let height = if sel.editing() && tool_options(sel.tool) {
             94
         } else if sel.mode == Mode::Video {
-            102
+            145
+        } else if sel.mode == Mode::Scroll {
+            100
         } else {
             54
         };
@@ -62,6 +64,19 @@ impl App {
             Style::Plain,
         )];
         if sel.editing() {
+            if sel.pin_target.is_none() {
+                buttons.push(Button::new(
+                    item(32, 8, 32, 38),
+                    Action::MoveRegion,
+                    "",
+                    Some(Icon::Grip),
+                    if sel.move_region {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    },
+                ));
+            }
             for (i, tool) in [
                 Tool::Pen,
                 Tool::Arrow,
@@ -75,7 +90,7 @@ impl App {
             .enumerate()
             {
                 buttons.push(Button::new(
-                    item(32 + i as i32 * 34, 8, 32, 38),
+                    item(66 + i as i32 * 34, 8, 32, 38),
                     Action::Tool(tool),
                     "",
                     Some(tool.into()),
@@ -89,7 +104,7 @@ impl App {
             for (i, color) in capture::COLORS.into_iter().enumerate() {
                 let w = if sel.color == color { 24 } else { 22 };
                 buttons.push(Button::new(
-                    item(278 + i as i32 * 24, 15, w, 24),
+                    item(312 + i as i32 * 24, 15, w, 24),
                     Action::Color(i),
                     "",
                     None,
@@ -97,7 +112,7 @@ impl App {
                 ));
             }
             buttons.push(Button::new(
-                item(401, 9, 32, 36),
+                item(435, 9, 32, 36),
                 Action::CustomColor,
                 "",
                 Some(Icon::Palette),
@@ -110,21 +125,21 @@ impl App {
             };
             buttons.extend([
                 Button::new(
-                    item(444, 9, 30, 36),
+                    item(478, 9, 30, 36),
                     Action::Undo,
                     "",
                     Some(Icon::Undo),
                     Style::Plain,
                 ),
                 Button::new(
-                    item(475, 9, 30, 36),
+                    item(509, 9, 30, 36),
                     Action::SaveShot,
                     "",
                     Some(Icon::Save),
                     Style::Plain,
                 ),
                 Button::new(
-                    item(506, 9, 30, 36),
+                    item(540, 9, 30, 36),
                     if sel.pin_target.is_some() {
                         Action::CopyShot
                     } else {
@@ -138,9 +153,9 @@ impl App {
                     }),
                     Style::Plain,
                 ),
-                Button::new(item(543, 9, 49, 36), action, "", Some(icon), Style::Primary),
+                Button::new(item(577, 9, 49, 36), action, "", Some(icon), Style::Primary),
                 Button::new(
-                    item(594, 9, 30, 36),
+                    item(628, 9, 30, 36),
                     Action::Close,
                     "",
                     Some(Icon::Close),
@@ -188,7 +203,18 @@ impl App {
                     },
                 ),
                 Button::new(
-                    item(if sel.mode == Mode::Video { 489 } else { 295 }, 8, 36, 38),
+                    item(290, 8, 113, 38),
+                    Action::Scroll,
+                    "Длинный",
+                    None,
+                    if sel.mode == Mode::Scroll {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    },
+                ),
+                Button::new(
+                    item(if sel.mode == Mode::Video { 506 } else { 410 }, 8, 36, 38),
                     Action::Close,
                     "",
                     Some(Icon::Close),
@@ -198,14 +224,14 @@ impl App {
             if sel.mode == Mode::Video {
                 buttons.extend([
                     Button::new(
-                        item(34, 55, 108, 36),
+                        item(22, 53, 108, 36),
                         Action::Mic,
                         "Микрофон",
                         Some(Icon::Mic),
                         if sel.mic { Style::Active } else { Style::Quiet },
                     ),
                     Button::new(
-                        item(147, 55, 129, 36),
+                        item(135, 53, 129, 36),
                         Action::Sound,
                         "Звук системы",
                         Some(Icon::Sound),
@@ -216,7 +242,18 @@ impl App {
                         },
                     ),
                     Button::new(
-                        item(284, 55, 59, 36),
+                        item(269, 53, 91, 36),
+                        Action::Cursor,
+                        "Курсор",
+                        None,
+                        if self.config.cursor {
+                            Style::Active
+                        } else {
+                            Style::Quiet
+                        },
+                    ),
+                    Button::new(
+                        item(381, 53, 67, 36),
                         Action::VideoFps(30),
                         "30 FPS",
                         None,
@@ -227,7 +264,7 @@ impl App {
                         },
                     ),
                     Button::new(
-                        item(347, 55, 59, 36),
+                        item(455, 53, 73, 36),
                         Action::VideoFps(60),
                         "60 FPS",
                         None,
@@ -237,16 +274,40 @@ impl App {
                             Style::Quiet
                         },
                     ),
+                    Button::new(
+                        item(22, 99, 144, 34),
+                        Action::FullMonitor,
+                        "Весь монитор",
+                        None,
+                        Style::Quiet,
+                    ),
                 ]);
-                if sel.video_ready() {
+                if sel.target.w > 0 && sel.target.h > 0 {
                     buttons.push(Button::new(
-                        item(417, 55, 108, 36),
+                        item(173, 99, 90, 34),
+                        Action::ResetRegion,
+                        "Сбросить",
+                        None,
+                        Style::Plain,
+                    ));
+                }
+                if sel.area_ready() {
+                    buttons.push(Button::new(
+                        item(406, 99, 122, 34),
                         Action::Start,
-                        "Начать",
+                        "Записать",
                         None,
                         Style::Primary,
                     ));
                 }
+            } else if sel.mode == Mode::Scroll && sel.area_ready() {
+                buttons.push(Button::new(
+                    item(322, 54, 113, 33),
+                    Action::BeginScroll,
+                    "Начать",
+                    None,
+                    Style::Primary,
+                ));
             }
         }
         for button in &mut buttons {
@@ -276,6 +337,32 @@ impl App {
 
     pub(super) fn record_layout(&self) -> Vec<Button> {
         let s = |x| ui::scale(self.bar_scale, x);
+        if self.scroll.is_some() {
+            return [
+                (15, 137, Action::AppendScroll, "Добавить кадр", Style::Quiet),
+                (
+                    157,
+                    125,
+                    Action::FinishScroll,
+                    "Скопировать",
+                    Style::Primary,
+                ),
+                (288, 79, Action::CancelScroll, "Отмена", Style::Plain),
+            ]
+            .into_iter()
+            .map(|(x, w, action, text, style)| {
+                let mut button = Button::new(
+                    Rect::new(s(x), s(48), s(w), s(32)),
+                    action,
+                    text,
+                    None,
+                    style,
+                );
+                button.light = true;
+                button
+            })
+            .collect();
+        }
         let text = if self.record.as_ref().is_some_and(|r| r.stopping) {
             "Сохраняем"
         } else {
@@ -497,29 +584,29 @@ impl App {
         }
     }
 
-    fn paint_overlay(&self, dc: HDC, sel: &Selection, dirty: Rect) {
+    fn paint_overlay(&self, dc: HDC, sel: &Selection, _dirty: Rect) {
         let sf = sel.scale;
         let s = |x| ui::scale(sf, x);
         let area = sel.shot.bounds();
         let target = sel.target;
-        if sel.mode == Mode::Video {
-            fill(dc, dirty, (0, 0, 0));
-            if target.w > 0 && target.h > 0 {
-                fill(dc, target, (1, 2, 3));
-            }
-        } else {
-            blit(dc, &sel.dim, area);
-            if target.w > 0 && target.h > 0 {
-                if let Some(frame) = sel.rendered.as_ref() {
+        blit(dc, &sel.dim, area);
+        if target.w > 0 && target.h > 0 {
+            unsafe {
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, target.x, target.y, target.right(), target.bottom());
+                if let Some(frame) = sel.live_blur.as_ref() {
+                    blit(dc, &frame.frame, target);
+                } else if let Some(drag) = sel.region_drag {
+                    blit(dc, &sel.shot, area);
+                    if let Some(frame) = &sel.rendered {
+                        blit(dc, frame, drag.region);
+                    }
+                } else if let Some(frame) = &sel.rendered {
                     blit(dc, frame, target);
                 } else {
-                    unsafe {
-                        let saved = SaveDC(dc);
-                        IntersectClipRect(dc, target.x, target.y, target.right(), target.bottom());
-                        blit(dc, &sel.shot, area);
-                        RestoreDC(dc, saved);
-                    }
+                    blit(dc, &sel.shot, area);
                 }
+                RestoreDC(dc, saved);
             }
         }
         if target.w > 1 && target.h > 1 {
@@ -530,7 +617,25 @@ impl App {
             if let Some(Mark::Blur(r, _)) = sel.blur_selection.and_then(|i| sel.edits.get(i)) {
                 outline(dc, sel.project_rect(*r).inset(-1), ACCENT, 1);
             }
-            if !sel.editing() {
+            if sel.pin_target.is_none()
+                && sel.anchor.is_none()
+                && sel.drawing.is_none()
+                && (sel.editing() || matches!(sel.mode, Mode::Video | Mode::Scroll))
+            {
+                let d = s(7).max(4);
+                for x in [target.x, target.right()] {
+                    for y in [target.y, target.bottom()] {
+                        round(
+                            dc,
+                            Rect::new(x - d / 2, y - d / 2, d, d),
+                            s(2),
+                            srez_ui::WHITE,
+                            srez_ui::ACCENT,
+                        );
+                    }
+                }
+            }
+            if !sel.editing() && sel.mode != Mode::Video {
                 let tag = Rect::new(target.right() - s(95), target.bottom() + s(8), s(95), s(24));
                 if area.intersect(tag) == tag {
                     round(dc, tag, s(6), PANEL, LINE);
@@ -563,22 +668,54 @@ impl App {
                 button.paint(dc, sel.hover, sf);
             }
         }
+        if sel.mode == Mode::Video {
+            let caption = if sel.target.w >= 16 && sel.target.h >= 16 {
+                format!("{} × {}", sel.target.w & !1, sel.target.h & !1)
+            } else {
+                "".into()
+            };
+            label(
+                dc,
+                Rect::new(panel.x + s(405), panel.y + s(7), s(99), s(38)),
+                &caption,
+                s(13),
+                false,
+                srez_ui::MUTED,
+                false,
+            );
+            if !sel.area_ready() {
+                let area = Rect::new(panel.x + s(406), panel.y + s(99), s(122), s(34));
+                round(dc, area, s(7), srez_ui::WASH, srez_ui::RULE);
+                label(dc, area, "Записать", s(13), false, srez_ui::MUTED, true);
+            }
+        }
+        if sel.mode == Mode::Scroll {
+            label(
+                dc,
+                Rect::new(panel.x + s(22), panel.y + s(52), s(296), s(36)),
+                "Выдели прокручиваемое содержимое",
+                s(13),
+                false,
+                srez_ui::MUTED,
+                false,
+            );
+        }
         if sel.editing() {
             fill(
                 dc,
-                Rect::new(panel.x + s(272), panel.y + s(14), 1, s(25)),
+                Rect::new(panel.x + s(306), panel.y + s(14), 1, s(25)),
                 srez_ui::RULE,
             );
             fill(
                 dc,
-                Rect::new(panel.x + s(437), panel.y + s(14), 1, s(25)),
+                Rect::new(panel.x + s(471), panel.y + s(14), 1, s(25)),
                 srez_ui::RULE,
             );
             if let Some(index) = capture::COLORS.iter().position(|color| *color == sel.color) {
                 outline(
                     dc,
                     Rect::new(
-                        panel.x + s(280 + index as i32 * 24),
+                        panel.x + s(314 + index as i32 * 24),
                         panel.y + s(17),
                         s(20),
                         s(20),
@@ -587,7 +724,7 @@ impl App {
                     1,
                 );
             }
-            let color_preview = Rect::new(panel.x + s(407), panel.y + s(38), s(19), s(3));
+            let color_preview = Rect::new(panel.x + s(441), panel.y + s(38), s(19), s(3));
             fill(dc, color_preview, sel.color);
             for (action, name, value, min, max) in [
                 (
@@ -622,6 +759,8 @@ impl App {
         let caption = ui::hit(&buttons, sel.hover).and_then(|action| match action {
             Action::Edit => Some("Снимок с разметкой"),
             Action::MovePanel => Some("Перетащить панель"),
+            Action::MoveRegion => Some("Переместить область · Пробел"),
+            Action::Start => Some("Начать запись · Enter"),
             Action::Tool(tool) => Some(tool.label()),
             Action::Pin if sel.pin_target.is_some() => Some("Применить к снимку"),
             Action::Pin => Some("Закрепить поверх окон"),
@@ -652,6 +791,8 @@ impl App {
             pin: self.pin_hotkey,
             listen: self.listen,
             hook_ok: self.hook_ok,
+            snipping_label: self.snipping_status.label(),
+            snipping_blocked: self.snipping_status == crate::snipping::Status::Blocked,
             hover: self.settings_action(self.hover, area),
             status: &self.settings_status,
             update: &self.update.label(),
@@ -666,6 +807,32 @@ impl App {
     fn paint_recorder(&self, dc: HDC, area: Rect) {
         let sf = self.bar_scale;
         let s = |x| ui::scale(sf, x);
+        if let Some(scroll) = &self.scroll {
+            round(dc, area.inset(1), s(11), srez_ui::PAPER, srez_ui::RULE);
+            label(
+                dc,
+                Rect::new(s(15), s(9), s(430), s(29)),
+                scroll.status,
+                s(13),
+                false,
+                srez_ui::INK,
+                false,
+            );
+            let dimensions = format!("{} × {}", scroll.frames.width(), scroll.frames.height());
+            label(
+                dc,
+                Rect::new(s(372), s(48), s(72), s(32)),
+                &dimensions,
+                s(11),
+                false,
+                srez_ui::MUTED,
+                true,
+            );
+            for button in self.record_layout() {
+                button.paint(dc, self.hover, sf);
+            }
+            return;
+        }
         let Some(rec) = self.record.as_ref() else {
             return;
         };

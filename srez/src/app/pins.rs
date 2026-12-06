@@ -215,7 +215,7 @@ impl App {
     }
 
     pub(super) fn edit_pin(&mut self, window: HWND) {
-        if self.record.is_some() || self.selection.is_some() {
+        if self.record.is_some() || self.scroll.is_some() || self.selection.is_some() {
             self.notice("Сначала заверши текущий захват.");
             return;
         }
@@ -243,7 +243,6 @@ impl App {
         sel.pin_target = Some(window as isize);
         sel.pixels = Some((*frame).clone());
         sel.render();
-        self.overlay_style(Mode::Edit);
         invalidate(self.overlay);
     }
 

@@ -1,12 +1,12 @@
 use crate::config::{Config, Hotkey};
 use srez_ui::{
-    ACCENT, ACCENT_HOVER, Align, Area, Canvas, FIELD, INK, MUTED, PAPER, RULE, WASH, WHITE, Weight,
+    ACCENT, ACCENT_HOVER, Align, Area, Canvas, FIELD, INK, MUTED, RULE, WASH, WHITE, Weight,
 };
 use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
 pub const WIDTH: i32 = 714;
-pub const HEIGHT: i32 = 728;
+pub const HEIGHT: i32 = 772;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -22,6 +22,7 @@ pub enum Control {
     Cursor,
     Autorun,
     Snipping,
+    SnippingShortcut,
     Update,
 }
 const CLOSE: Area = Area(661, 27, 24, 28);
@@ -35,8 +36,9 @@ const MIC: Area = Area(426, 403, 107, 34);
 const SOUND: Area = Area(541, 403, 140, 34);
 const CURSOR: Area = Area(507, 444, 174, 36);
 const AUTORUN: Area = Area(507, 526, 174, 36);
-const SNIPPING: Area = Area(422, 574, 259, 34);
-const UPDATE: Area = Area(422, 636, 259, 34);
+const SHORTCUT: Area = Area(422, 574, 259, 34);
+const SNIPPING: Area = Area(422, 619, 259, 34);
+const UPDATE: Area = Area(422, 675, 259, 34);
 
 pub fn hit(x: i32, y: i32) -> Option<Control> {
     [
@@ -52,6 +54,7 @@ pub fn hit(x: i32, y: i32) -> Option<Control> {
         (CURSOR, Control::Cursor),
         (AUTORUN, Control::Autorun),
         (SNIPPING, Control::Snipping),
+        (SHORTCUT, Control::SnippingShortcut),
         (UPDATE, Control::Update),
     ]
     .into_iter()
@@ -65,6 +68,8 @@ pub struct View<'a> {
     pub pin: Option<Hotkey>,
     pub listen: Option<bool>,
     pub hook_ok: bool,
+    pub snipping_label: &'a str,
+    pub snipping_blocked: bool,
     pub hover: Option<Control>,
     pub status: &'a str,
     pub update: &'a str,
@@ -201,45 +206,50 @@ pub fn render(view: &View<'_>, w: u32, h: u32) -> Option<Pixmap> {
         config.autorun,
         view.hover == Some(Control::Autorun),
     );
+    row(&mut surface, SHORTCUT, "Win + Shift + S");
+    let route = if config.take_snipping_shortcut && view.hook_ok {
+        "Срез · вернуть Windows"
+    } else if config.take_snipping_shortcut {
+        "Ошибка хоткея · вернуть Windows"
+    } else {
+        "Windows · назначить Срезу"
+    };
+    pill(
+        &mut surface,
+        SHORTCUT,
+        route,
+        false,
+        view.hover == Some(Control::SnippingShortcut),
+    );
     surface.text(
-        Area(32, 565, 362, 26),
+        Area(32, 615, 362, 22),
         "Штатные «Ножницы»",
         16.,
         Weight::Medium,
         INK,
         Align::Left,
     );
-    let route = if config.take_snipping_shortcut {
-        if view.hook_ok {
-            "Win + Shift + S · Срез"
-        } else {
-            "Системный хоткей не подключён"
-        }
-    } else {
-        "Win + Shift + S · Windows"
-    };
     surface.text(
-        Area(32, 594, 355, 21),
-        route,
+        Area(32, 639, 371, 20),
+        view.snipping_label,
         13.,
         Weight::Regular,
         MUTED,
         Align::Left,
     );
-    let action = if config.take_snipping_shortcut {
-        "Включить штатные «Ножницы»"
+    let action = if view.snipping_blocked {
+        "Разрешить запуск"
     } else {
-        "Выключить штатные «Ножницы»"
+        "Отключить запуск"
     };
-    let hover = view.hover == Some(Control::Snipping);
-    surface.rounded(
+    pill(
+        &mut surface,
         SNIPPING,
-        7.,
-        if hover { WASH } else { PAPER },
-        Some(if hover { ACCENT_HOVER } else { RULE }),
+        action,
+        false,
+        view.hover == Some(Control::Snipping),
     );
-    surface.text(SNIPPING, action, 13., Weight::Medium, ACCENT, Align::Center);
-    surface.line(&[(32., 624.), (681., 624.)], RULE, 1.);
+    surface.line(&[(32., 665.), (681., 665.)], RULE, 1.);
     row(&mut surface, UPDATE, &format!("Версия {}", view.version));
     pill(
         &mut surface,
@@ -249,7 +259,7 @@ pub fn render(view: &View<'_>, w: u32, h: u32) -> Option<Pixmap> {
         view.hover == Some(Control::Update),
     );
     if !view.status.is_empty() {
-        surface.paragraph(Area(32, 677, 643, 47), view.status, 13., MUTED);
+        surface.paragraph(Area(32, 716, 643, 47), view.status, 13., MUTED);
     }
     Some(surface.finish())
 }
@@ -354,6 +364,8 @@ pub fn preview(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>>
         pin: config.pin,
         listen: None,
         hook_ok: true,
+        snipping_label: "Запрет запуска не задан",
+        snipping_blocked: false,
         hover: None,
         status: "",
         update: "Проверить обновления",

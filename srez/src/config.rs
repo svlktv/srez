@@ -54,6 +54,7 @@ pub enum Mode {
     Shot,
     Edit,
     Video,
+    Scroll,
 }
 impl Mode {
     pub fn label(self) -> &'static str {
@@ -61,6 +62,7 @@ impl Mode {
             Self::Shot => "Снимок",
             Self::Edit => "Разметка",
             Self::Video => "Видео",
+            Self::Scroll => "Длинный снимок",
         }
     }
 }
