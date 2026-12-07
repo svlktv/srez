@@ -10,6 +10,54 @@ pub enum Append {
     Limit,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScrollStep {
+    Advance,
+    Resample,
+    Complete,
+    Manual,
+}
+
+#[derive(Default)]
+pub struct AutoProgress {
+    added: bool,
+    unchanged: u8,
+    unresolved: u8,
+}
+
+impl AutoProgress {
+    pub fn after(&mut self, result: Append) -> ScrollStep {
+        match result {
+            Append::Added => {
+                self.added = true;
+                self.unchanged = 0;
+                self.unresolved = 0;
+                ScrollStep::Advance
+            }
+            Append::Same => {
+                self.unresolved = 0;
+                self.unchanged += 1;
+                if self.unchanged < 2 {
+                    ScrollStep::Advance
+                } else if self.added {
+                    ScrollStep::Complete
+                } else {
+                    ScrollStep::Manual
+                }
+            }
+            Append::NoOverlap => {
+                self.unresolved += 1;
+                if self.unresolved < 3 {
+                    ScrollStep::Resample
+                } else {
+                    ScrollStep::Manual
+                }
+            }
+            Append::Limit => ScrollStep::Complete,
+        }
+    }
+}
+
 pub struct ScrollStack {
     combined: Frame,
     previous: Vec<u64>,
@@ -53,6 +101,10 @@ impl ScrollStack {
         Append::Added
     }
 
+    pub fn image(&self) -> &Frame {
+        &self.combined
+    }
+
     pub fn finish(self) -> Frame {
         self.combined
     }
@@ -82,7 +134,7 @@ fn overlap(previous: &[u64], next: &[u64]) -> Option<usize> {
     let min_overlap = (height / 5).max(28);
     let mut best: Option<(usize, usize)> = None;
     let mut runner_up = 0;
-    for offset in 2..height.saturating_sub(min_overlap) + 1 {
+    for offset in 1..=height.saturating_sub(min_overlap) {
         let common = height - offset;
         let edge = (common / 15).min(10);
         let stride = (common / 96).max(1);
@@ -139,5 +191,36 @@ mod tests {
         let stitched = stack.finish();
         assert_eq!(stitched.h, 152);
         assert_eq!(&stitched.data[110 * 72 * 4..], &next.data[68 * 72 * 4..]);
+    }
+
+    #[test]
+    fn keeps_the_last_row_when_the_page_stops_one_pixel_lower() {
+        let mut stack = ScrollStack::new(section(0));
+        assert_eq!(stack.push(section(1)), Append::Added);
+        assert_eq!(stack.height(), 111);
+    }
+
+    #[test]
+    fn auto_copies_at_the_end_only_if_scrolling_extended_the_image() {
+        let mut stalled = AutoProgress::default();
+        assert_eq!(stalled.after(Append::Same), ScrollStep::Advance);
+        assert_eq!(stalled.after(Append::Same), ScrollStep::Manual);
+
+        let mut running = AutoProgress::default();
+        assert_eq!(running.after(Append::Same), ScrollStep::Advance);
+        assert_eq!(running.after(Append::Added), ScrollStep::Advance);
+        assert_eq!(running.after(Append::Same), ScrollStep::Advance);
+        assert_eq!(running.after(Append::Same), ScrollStep::Complete);
+    }
+
+    #[test]
+    fn retries_the_frame_without_scrolling_past_an_unmatched_section() {
+        let mut running = AutoProgress::default();
+        assert_eq!(running.after(Append::NoOverlap), ScrollStep::Resample);
+        assert_eq!(running.after(Append::Added), ScrollStep::Advance);
+        for _ in 0..2 {
+            assert_eq!(running.after(Append::NoOverlap), ScrollStep::Resample);
+        }
+        assert_eq!(running.after(Append::NoOverlap), ScrollStep::Manual);
     }
 }

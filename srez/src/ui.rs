@@ -76,6 +76,7 @@ pub enum Action {
     Scroll,
     BeginScroll,
     AppendScroll,
+    ManualScroll,
     FinishScroll,
     CancelScroll,
     Tool(Tool),

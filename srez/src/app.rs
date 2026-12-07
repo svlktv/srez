@@ -9,7 +9,7 @@ use crate::config::{Config, Hotkey, Mode, Quality};
 use crate::export::{Clip, Format, Profile};
 use crate::native::*;
 use crate::palette::{self, Picker, Surface};
-use crate::scroll::{Append, ScrollStack};
+use crate::scroll::{Append, AutoProgress, ScrollStack, ScrollStep};
 use crate::ui::{self, Action, Tool};
 use crate::updates;
 use crate::video::{self, Event, Recording};
@@ -44,6 +44,8 @@ const PIN_LAST: u32 = WM_APP + 16;
 const EXIT: u32 = WM_APP + 17;
 const MAIN_HOTKEY: i32 = 100;
 const PIN_HOTKEY: i32 = 101;
+const SCROLL_TIMER: usize = 3;
+const SCROLL_SETTLE_MS: u32 = 350;
 
 thread_local! { static STATE:RefCell<Option<App>>=const {RefCell::new(None)}; }
 
@@ -378,6 +380,7 @@ struct Rec {
 struct ScrollCapture {
     region: Rect,
     frames: ScrollStack,
+    auto: Option<(HWND, AutoProgress)>,
     status: &'static str,
 }
 
@@ -719,6 +722,7 @@ impl App {
                 INPUT_OK => self.close_input(true),
                 INPUT_CANCEL => self.close_input(false),
                 WM_TIMER if w == 2 => self.check_update(false),
+                WM_TIMER if w == SCROLL_TIMER => self.scroll_tick(),
                 WM_TIMER => self.tick(),
                 REMAP => self.accept_remap(Hotkey {
                     mods: (w >> 8) as u8,
@@ -1132,8 +1136,12 @@ impl App {
     }
 
     fn show_capture(&mut self) {
-        if self.scroll.is_some() {
-            self.append_scroll();
+        if let Some(scroll) = &self.scroll {
+            if scroll.auto.is_some() {
+                self.finish_scroll("Длинный снимок скопирован.");
+            } else {
+                self.append_scroll();
+            }
             return;
         }
         if self.record.is_some() {
@@ -1741,7 +1749,8 @@ impl App {
             Action::Scroll => self.set_mode(Mode::Scroll),
             Action::BeginScroll => self.begin_scroll(),
             Action::AppendScroll => self.append_scroll(),
-            Action::FinishScroll => self.finish_scroll(),
+            Action::ManualScroll => self.manual_scroll("Прокрути ниже и нажми «Добавить кадр»."),
+            Action::FinishScroll => self.finish_scroll("Длинный снимок скопирован."),
             Action::CancelScroll => self.cancel_scroll(),
             Action::Close => {
                 if self.selection.is_some() {
@@ -2433,6 +2442,13 @@ fn timeline_at(bar: Rect, p: Point) -> f64 {
     ((p.x - bar.x) as f64 / bar.w.max(1) as f64).clamp(0., 1.)
 }
 
+fn scroll_point(region: Rect) -> POINT {
+    POINT {
+        x: region.x + region.w / 2,
+        y: region.y + region.h / 2,
+    }
+}
+
 impl App {
     fn begin_scroll(&mut self) {
         let Some(sel) = self
@@ -2450,12 +2466,16 @@ impl App {
         let (w, h) = (size(460), size(92));
         let margin = size(10);
         let x = (region.x + (region.w - w) / 2).clamp(work.x, (work.right() - w).max(work.x));
-        let y = if region.y >= work.y + h + margin {
-            region.y - h - margin
+        let bar = if region.y >= work.y + h + margin {
+            Rect::new(x, region.y - h - margin, w, h)
         } else if region.bottom() + h + margin <= work.bottom() {
-            region.bottom() + margin
+            Rect::new(x, region.bottom() + margin, w, h)
+        } else if region.right() + w + margin <= work.right() {
+            Rect::new(region.right() + margin, work.y, w, h)
+        } else if region.x >= work.x + w + margin {
+            Rect::new(region.x - w - margin, work.y, w, h)
         } else {
-            work.y
+            Rect::new(x, work.y, w, h)
         };
         self.close_capture();
         unsafe { DwmFlushForCapture() };
@@ -2463,39 +2483,135 @@ impl App {
             self.notice("Не удалось снять первую часть длинного снимка.");
             return;
         };
+        let source = unsafe { GetAncestor(WindowFromPoint(scroll_point(region)), GA_ROOT) };
         self.scroll = Some(ScrollCapture {
             region,
             frames: ScrollStack::new(frame),
-            status: "Прокрути вниз, оставив часть предыдущего кадра.",
+            auto: Some((source, AutoProgress::default())),
+            status: "Прокручиваем и собираем снимок…",
         });
-        place(self.recorder, Rect::new(x, y, w, h), true);
-    }
-
-    fn append_scroll(&mut self) {
-        let Some(scroll) = self.scroll.as_mut() else {
-            return;
-        };
-        let bar = window_area(self.recorder);
-        hide(self.recorder);
-        unsafe { DwmFlushForCapture() };
-        scroll.status = match grab(scroll.region).map(|frame| scroll.frames.push(frame)) {
-            Some(Append::Added) => "Добавлено. Прокрути дальше или скопируй снимок.",
-            Some(Append::Same) => "Кадр тот же. Прокрути содержимое вниз.",
-            Some(Append::NoOverlap) => "Сдвиг не совпал. Вернись чуть выше и попробуй снова.",
-            Some(Append::Limit) => "Достигнут предел размера. Можно скопировать снимок.",
-            None => "Не удалось получить кадр.",
-        };
         place(self.recorder, bar, true);
-    }
-
-    fn finish_scroll(&mut self) {
-        if let Some(scroll) = self.scroll.take() {
-            hide(self.recorder);
-            self.finish_image(scroll.frames.finish());
+        if unsafe { SetTimer(self.service, SCROLL_TIMER, SCROLL_SETTLE_MS, None) } == 0
+            || !self.scroll_down()
+        {
+            self.manual_scroll("Автопрокрутка недоступна. Прокрути вручную.");
         }
     }
 
+    fn scroll_window(&self) -> Option<(HWND, POINT)> {
+        let scroll = self.scroll.as_ref()?;
+        let (source, _) = scroll.auto.as_ref()?;
+        let point = scroll_point(scroll.region);
+        let target = unsafe { WindowFromPoint(point) };
+        if source.is_null() || unsafe { GetAncestor(target, GA_ROOT) } != *source {
+            return None;
+        }
+        Some((target, point))
+    }
+
+    fn scroll_down(&self) -> bool {
+        let Some((target, point)) = self.scroll_window() else {
+            return false;
+        };
+        let delta = (-(WHEEL_DELTA as i16) as u16 as usize) << 16;
+        let position = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);
+        unsafe { PostMessageW(target, WM_MOUSEWHEEL, delta, position as LPARAM) != 0 }
+    }
+
+    fn scroll_frame(&self) -> Option<Frame> {
+        let region = self.scroll.as_ref()?.region;
+        let bar = window_area(self.recorder);
+        let overlap = region.intersect(bar);
+        if overlap.w == 0 || overlap.h == 0 {
+            return grab(region);
+        }
+        hide(self.recorder);
+        unsafe { DwmFlushForCapture() };
+        let frame = grab(region);
+        place(self.recorder, bar, true);
+        frame
+    }
+
+    fn scroll_tick(&mut self) {
+        if !self
+            .scroll
+            .as_ref()
+            .is_some_and(|scroll| scroll.auto.is_some())
+        {
+            return;
+        }
+        if self.scroll_window().is_none() {
+            self.manual_scroll("Окно сменилось. Вернись к нему и прокрути вручную.");
+            return;
+        }
+        let Some(frame) = self.scroll_frame() else {
+            self.manual_scroll("Не удалось получить кадр. Можно продолжить вручную.");
+            return;
+        };
+        let scroll = self.scroll.as_mut().unwrap();
+        let result = scroll.frames.push(frame);
+        match scroll.auto.as_mut().unwrap().1.after(result) {
+            ScrollStep::Advance => {
+                invalidate(self.recorder);
+                if !self.scroll_down() {
+                    self.manual_scroll("Автопрокрутка остановилась. Можно продолжить вручную.");
+                }
+            }
+            ScrollStep::Resample => {}
+            ScrollStep::Complete => self.finish_scroll(if result == Append::Limit {
+                "Достигнут предел размера. Снимок скопирован."
+            } else {
+                "Длинный снимок скопирован."
+            }),
+            ScrollStep::Manual => self.manual_scroll(if result == Append::Same {
+                "Страница не сдвинулась. Попробуй прокрутить вручную."
+            } else {
+                "Кадры не совпали. Вернись чуть выше и добавь кадр."
+            }),
+        }
+    }
+
+    fn manual_scroll(&mut self, status: &'static str) {
+        unsafe { KillTimer(self.service, SCROLL_TIMER) };
+        if let Some(scroll) = self.scroll.as_mut() {
+            scroll.auto = None;
+            scroll.status = status;
+            invalidate(self.recorder);
+        }
+    }
+
+    fn append_scroll(&mut self) {
+        let frame = self.scroll_frame();
+        let Some(scroll) = self.scroll.as_mut() else {
+            return;
+        };
+        scroll.status = match frame.map(|frame| scroll.frames.push(frame)) {
+            Some(Append::Added) => "Добавлено. Прокрути дальше или скопируй снимок.",
+            Some(Append::Same) => "Кадр тот же. Прокрути ниже и добавь кадр.",
+            Some(Append::NoOverlap) => "Кадры не совпали. Вернись чуть выше и добавь кадр.",
+            Some(Append::Limit) => "Достигнут предел размера. Можно скопировать снимок.",
+            None => "Не удалось получить кадр.",
+        };
+        invalidate(self.recorder);
+    }
+
+    fn finish_scroll(&mut self, status: &'static str) {
+        let Some(scroll) = self.scroll.as_ref() else {
+            return;
+        };
+        if let Err(error) = copy_image(self.service, scroll.frames.image()) {
+            self.manual_scroll("Не удалось скопировать. Попробуй ещё раз.");
+            self.notice(&error);
+            return;
+        }
+        let scroll = self.scroll.take().unwrap();
+        self.last = Some(Rc::new(scroll.frames.finish()));
+        self.cancel_scroll();
+        self.notice(status);
+    }
+
     fn cancel_scroll(&mut self) {
+        unsafe { KillTimer(self.service, SCROLL_TIMER) };
         self.scroll = None;
         hide(self.recorder);
     }

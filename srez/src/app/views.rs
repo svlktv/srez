@@ -205,7 +205,7 @@ impl App {
                 Button::new(
                     item(290, 8, 113, 38),
                     Action::Scroll,
-                    "Длинный",
+                    "С прокруткой",
                     None,
                     if sel.mode == Mode::Scroll {
                         Style::Active
@@ -304,7 +304,7 @@ impl App {
                 buttons.push(Button::new(
                     item(322, 54, 113, 33),
                     Action::BeginScroll,
-                    "Начать",
+                    "Снять",
                     None,
                     Style::Primary,
                 ));
@@ -337,9 +337,14 @@ impl App {
 
     pub(super) fn record_layout(&self) -> Vec<Button> {
         let s = |x| ui::scale(self.bar_scale, x);
-        if self.scroll.is_some() {
+        if let Some(scroll) = &self.scroll {
+            let (action, text) = if scroll.auto.is_some() {
+                (Action::ManualScroll, "Вручную")
+            } else {
+                (Action::AppendScroll, "Добавить кадр")
+            };
             return [
-                (15, 137, Action::AppendScroll, "Добавить кадр", Style::Quiet),
+                (15, 137, action, text, Style::Quiet),
                 (
                     157,
                     125,
@@ -721,7 +726,7 @@ impl App {
             label(
                 dc,
                 Rect::new(panel.x + s(22), panel.y + s(52), s(296), s(36)),
-                "Выдели прокручиваемое содержимое",
+                "Выдели видимую часть страницы",
                 s(13),
                 false,
                 srez_ui::MUTED,
