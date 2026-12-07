@@ -4,7 +4,9 @@ use self::pins::Pin;
 mod hotkey;
 mod views;
 
-use crate::capture::{self, Color, Frame, LiveBlur, Mark, Point, Rect, RegionHandle};
+use crate::capture::{
+    self, Color, Frame, LiveBlur, Mark, MarkGeometry, MarkHandle, Point, Rect, RegionHandle,
+};
 use crate::config::{Config, Hotkey, Mode, Quality};
 use crate::export::{Clip, Format, Profile};
 use crate::native::*;
@@ -74,6 +76,7 @@ struct Selection {
     tool: Tool,
     color: Color,
     stroke_width: u32,
+    highlight_width: u32,
     blur_width: u32,
     blur: u32,
     blur_selection: Option<usize>,
@@ -93,18 +96,21 @@ struct RegionDrag {
 #[derive(Clone, Copy)]
 struct ShapeDrag {
     index: usize,
-    rect: RegionDrag,
+    geometry: MarkGeometry,
+    pointer: Point,
+    handle: MarkHandle,
 }
 
 enum EditHandle {
     Region(RegionHandle),
-    Shape(usize, Rect, RegionHandle),
+    Shape(usize, MarkGeometry, MarkHandle),
 }
 
 impl EditHandle {
-    fn handle(self) -> RegionHandle {
+    fn cursor(self) -> windows_sys::core::PCWSTR {
         match self {
-            Self::Region(handle) | Self::Shape(_, _, handle) => handle,
+            Self::Region(handle) => region_cursor(handle),
+            Self::Shape(_, _, handle) => mark_cursor(handle),
         }
     }
 }
@@ -164,7 +170,7 @@ impl Selection {
         })
     }
 
-    fn editable_shape(&self) -> Option<(usize, Rect)> {
+    fn editable_shape(&self) -> Option<(usize, MarkGeometry)> {
         if !self.editing()
             || self.drawing.is_some()
             || self.region_drag.is_some()
@@ -177,13 +183,11 @@ impl Selection {
 
     fn edit_handle(&self, p: Point, space: bool) -> Option<EditHandle> {
         if !space {
-            if let Some((index, rect)) = self.editable_shape() {
+            if let Some((index, geometry)) = self.editable_shape() {
                 let edge = ui::scale(self.scale, 5);
                 if self.target.inset(-edge).contains(p) {
-                    if let Some(handle) =
-                        capture::rectangle_handle(self.project_rect(rect), p, edge)
-                    {
-                        return Some(EditHandle::Shape(index, rect, handle));
+                    if let Some(handle) = self.project_geometry(geometry).hit(p, edge) {
+                        return Some(EditHandle::Shape(index, geometry, handle));
                     }
                 }
             }
@@ -195,7 +199,7 @@ impl Selection {
         let Some(drag) = self.shape_drag.take() else {
             return false;
         };
-        self.edits[drag.index].set_rectangle(drag.rect.region);
+        self.edits[drag.index].set_geometry(drag.geometry);
         self.render();
         true
     }
@@ -223,10 +227,10 @@ impl Selection {
             return;
         };
         for mark in &self.edits {
-            if let Mark::Text(at, text, color) = mark {
-                text_on(&mut out, *at, text, *color);
-            } else {
-                capture::paint_mark(&mut out, mark);
+            match mark {
+                Mark::Text(at, text, color) => text_on(&mut out, *at, text, *color),
+                Mark::Badge(at, number, color) => badge_on(&mut out, *at, *number, *color),
+                _ => capture::paint_mark(&mut out, mark),
             }
         }
         self.rendered = Some(out);
@@ -271,11 +275,24 @@ impl Selection {
         )
     }
 
-    fn brush_size(&self) -> u32 {
-        if self.tool == Tool::BlurBrush {
-            self.blur_width
-        } else {
-            self.stroke_width
+    fn project_geometry(&self, geometry: MarkGeometry) -> MarkGeometry {
+        match geometry {
+            MarkGeometry::Area(rect) => MarkGeometry::Area(self.project_rect(rect)),
+            MarkGeometry::Segment(a, b) => {
+                MarkGeometry::Segment(self.project_point(a), self.project_point(b))
+            }
+            MarkGeometry::Badge(at, radius) => MarkGeometry::Badge(
+                self.project_point(at),
+                (radius as f32 * self.image_scale().0).round().max(1.) as i32,
+            ),
+        }
+    }
+
+    fn stroke_measure(&self) -> (&'static str, u32, u32, u32) {
+        match self.tool {
+            Tool::BlurBrush => ("Размер кисти", self.blur_width, 8, 160),
+            Tool::Highlight => ("Размер маркера", self.highlight_width, 8, 80),
+            _ => ("Толщина", self.stroke_width, 1, 30),
         }
     }
 }
@@ -414,6 +431,7 @@ struct App {
     preview: Option<Preview>,
     pins: HashMap<isize, Pin>,
     last: Option<Rc<Frame>>,
+    last_region: Option<Rect>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     hover: Point,
@@ -501,6 +519,7 @@ pub fn run() {
             preview: None,
             pins: HashMap::new(),
             last: None,
+            last_region: None,
             tx,
             rx,
             hover: Point::new(-1, -1),
@@ -1068,6 +1087,7 @@ impl App {
                 }
                 let actions = [
                     ("Выделить область", 1),
+                    ("Снять ту же область", 7),
                     ("Настройки", 2),
                     ("Последняя запись", 3),
                     ("Закрепить последний снимок", 4),
@@ -1077,6 +1097,7 @@ impl App {
                     let available = match id {
                         3 => self.preview.is_some(),
                         4 => self.last.is_some(),
+                        7 => self.last_region.is_some(),
                         _ => true,
                     };
                     AppendMenuW(
@@ -1109,6 +1130,7 @@ impl App {
                     4 => self.pin_last(),
                     5 => self.exit(),
                     6 => self.manual_update(),
+                    7 => self.repeat_region(),
                     _ => {}
                 }
             },
@@ -1188,6 +1210,7 @@ impl App {
             tool: Tool::Pen,
             color: self.config.mark_color,
             stroke_width: self.config.stroke_width,
+            highlight_width: self.config.highlight_width,
             blur_width: self.config.blur_width,
             blur: self.config.blur_strength,
             blur_selection: None,
@@ -1208,7 +1231,7 @@ impl App {
         };
         let (panel, buttons) = self.overlay_layout(selection);
         let icon = if let Some(drag) = selection.shape_drag {
-            region_cursor(drag.rect.handle)
+            mark_cursor(drag.handle)
         } else if let Some(drag) = selection.region_drag {
             region_cursor(drag.handle)
         } else if selection.toolbar_drag.is_some()
@@ -1221,7 +1244,7 @@ impl App {
             } else {
                 selection
                     .edit_handle(p, unsafe { GetKeyState(VK_SPACE as i32) < 0 })
-                    .map_or(IDC_CROSS, |hit| region_cursor(hit.handle()))
+                    .map_or(IDC_CROSS, EditHandle::cursor)
             }
         } else {
             IDC_CROSS
@@ -1321,14 +1344,12 @@ impl App {
                             handle,
                         });
                     }
-                    EditHandle::Shape(index, region, handle) => {
+                    EditHandle::Shape(index, geometry, handle) => {
                         selection.shape_drag = Some(ShapeDrag {
                             index,
-                            rect: RegionDrag {
-                                region,
-                                pointer: p,
-                                handle,
-                            },
+                            geometry,
+                            pointer: p,
+                            handle,
                         });
                     }
                 }
@@ -1353,8 +1374,22 @@ impl App {
                 let area = Rect::new(local.x, local.y, 0, 0);
                 selection.drawing = Some(match selection.tool {
                     Tool::Pen => Mark::Pen(vec![local], color, selection.stroke_width),
+                    Tool::Highlight => {
+                        Mark::Highlight(vec![local], color, selection.highlight_width)
+                    }
+                    Tool::Line => Mark::Line(local, local, color, selection.stroke_width),
                     Tool::Arrow => Mark::Arrow(local, local, color, selection.stroke_width),
                     Tool::Box => Mark::Box(area, color, selection.stroke_width),
+                    Tool::Ellipse => Mark::Ellipse(area, color, selection.stroke_width),
+                    Tool::Badge => {
+                        let number = selection
+                            .edits
+                            .iter()
+                            .filter(|mark| matches!(mark, Mark::Badge(..)))
+                            .count() as u32
+                            + 1;
+                        Mark::Badge(local, number, color)
+                    }
                     Tool::Blur => Mark::Blur(area, selection.blur),
                     Tool::BlurBrush => {
                         selection.begin_live_blur(local);
@@ -1473,18 +1508,16 @@ impl App {
             let was = sel.hover;
             let old = sel.target;
             sel.hover = p;
-            if let Some(ShapeDrag { index, rect: drag }) = sel.shape_drag {
+            if let Some(drag) = sel.shape_drag {
                 let (sx, sy) = sel.image_scale();
-                let area = capture::adjust_rectangle(
-                    drag.region,
+                let geometry = drag.geometry.adjusted(
                     drag.handle,
                     ((p.x - drag.pointer.x) as f32 / sx).round() as i32,
                     ((p.y - drag.pointer.y) as f32 / sy).round() as i32,
-                    cover(sel.pixels.as_ref().unwrap().bounds(), drag.region),
-                    2,
+                    sel.pixels.as_ref().unwrap().bounds(),
                 );
-                if sel.edits[index].rectangle() != Some(area) {
-                    sel.edits[index].set_rectangle(area);
+                if sel.edits[drag.index].geometry() != Some(geometry) {
+                    sel.edits[drag.index].set_geometry(geometry);
                     sel.render();
                     invalidate_area(hwnd, sel.target.inset(-ui::scale(sel.scale, 12)));
                 }
@@ -1533,7 +1566,7 @@ impl App {
                 let local = sel.pixels.as_ref().map(|_| sel.edit_point(p));
                 if let (Some(mark), Some(point)) = (sel.drawing.as_mut(), local) {
                     let previous = match mark {
-                        Mark::BlurBrush(points, width, _) => {
+                        Mark::BlurBrush(points, width, _) | Mark::Highlight(points, _, width) => {
                             points.last().map(|&last| (last, *width))
                         }
                         _ => None,
@@ -1556,15 +1589,29 @@ impl App {
                                 points.push(point);
                             }
                         }
-                        Mark::Pen(points, _, _) => {
+                        Mark::Pen(points, _, _) | Mark::Highlight(points, _, _) => {
                             if points.last() != Some(&point) {
                                 points.push(point);
                             }
                         }
-                        Mark::Arrow(_, end, _, _) => *end = point,
-                        Mark::Box(area, _, _) | Mark::Blur(area, _) | Mark::Mask(area) => {
+                        Mark::Line(start, end, ..) | Mark::Arrow(start, end, ..) => {
+                            *end = if unsafe { GetKeyState(VK_SHIFT as i32) < 0 } {
+                                capture::snapped_segment(*start, point)
+                            } else {
+                                point
+                            };
+                        }
+                        Mark::Box(area, ..) | Mark::Ellipse(area, ..) => {
+                            *area = if unsafe { GetKeyState(VK_SHIFT as i32) < 0 } {
+                                capture::square_between(sel.drawing_origin, point)
+                            } else {
+                                Rect::between(sel.drawing_origin, point)
+                            };
+                        }
+                        Mark::Blur(area, _) | Mark::Mask(area) => {
                             *area = Rect::between(sel.drawing_origin, point)
                         }
+                        Mark::Badge(center, ..) => *center = point,
                         Mark::Text(..) => {}
                     }
                     let after = previous.map_or_else(
@@ -1658,12 +1705,17 @@ impl App {
         }
         if sel.slider_drag.take().is_some() {
             self.config.stroke_width = sel.stroke_width;
+            self.config.highlight_width = sel.highlight_width;
             self.config.blur_width = sel.blur_width;
             self.config.blur_strength = sel.blur;
             self.persist();
             return;
         }
         if let Some(mark) = sel.drawing.take() {
+            if matches!(mark.geometry(), Some(MarkGeometry::Segment(a, b)) if a == b) {
+                invalidate(hwnd);
+                return;
+            }
             if let Some(area) = mark.rectangle() {
                 if area.w < 2 || area.h < 2 {
                     if matches!(mark, Mark::Blur(..)) {
@@ -1744,6 +1796,7 @@ impl App {
                 invalidate(self.overlay);
             }
             Action::Shot => self.set_mode(Mode::Shot),
+            Action::RepeatShot => self.repeat_region(),
             Action::Edit => self.set_mode(Mode::Edit),
             Action::Video => self.set_mode(Mode::Video),
             Action::Scroll => self.set_mode(Mode::Scroll),
@@ -1794,6 +1847,7 @@ impl App {
                 {
                     let frame = Rc::new(frame);
                     self.last = Some(frame.clone());
+                    self.remember_region();
                     let original = self.selection.as_ref().and_then(|sel| sel.pin_target);
                     if let Some(pin) = original.and_then(|id| self.pins.get_mut(&id)) {
                         pin.frame = frame;
@@ -2021,6 +2075,18 @@ impl App {
                 return true;
             }
             let control = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+            if !control
+                && key == b'R' as u16
+                && self.last_region.is_some()
+                && self.selection.as_ref().is_some_and(|sel| {
+                    matches!(sel.mode, Mode::Shot | Mode::Edit)
+                        && sel.anchor.is_none()
+                        && !sel.editing()
+                })
+            {
+                self.repeat_region();
+                return true;
+            }
             if control {
                 let action = match key as u8 {
                     b'C' => Some(Action::CopyShot),
@@ -2073,8 +2139,51 @@ impl App {
             self.notice(&e);
             return;
         }
+        self.remember_region();
         self.close_capture();
     }
+
+    fn remember_region(&mut self) {
+        if let Some(sel) = self
+            .selection
+            .as_ref()
+            .filter(|sel| sel.pin_target.is_none())
+        {
+            if sel.target.w >= 2 && sel.target.h >= 2 {
+                self.last_region = Some(sel.target.offset(sel.desk.x, sel.desk.y));
+            }
+        }
+    }
+
+    fn repeat_region(&mut self) {
+        if self.record.is_some() || self.scroll.is_some() {
+            self.notice("Сначала заверши текущий захват.");
+            return;
+        }
+        let Some(region) = self.last_region else {
+            return;
+        };
+        if region.intersect(desktop()) != region {
+            self.notice("Предыдущая область теперь за пределами экрана. Выдели её заново.");
+            return;
+        }
+        let frame = self
+            .selection
+            .as_ref()
+            .filter(|sel| region.intersect(sel.desk) == region)
+            .map(|sel| sel.shot.crop(region.offset(-sel.desk.x, -sel.desk.y)));
+        self.close_capture();
+        let frame = frame.or_else(|| {
+            unsafe { DwmFlushForCapture() };
+            grab(region)
+        });
+        if let Some(frame) = frame {
+            self.finish_image(frame);
+        } else {
+            self.notice("Не удалось снять предыдущую область.");
+        }
+    }
+
     fn save_shot(&mut self) {
         let Some(frame) = self
             .selection
@@ -2090,6 +2199,7 @@ impl App {
             match frame.save_png(&path) {
                 Ok(()) => {
                     self.last = Some(Rc::new(frame));
+                    self.remember_region();
                     self.close_capture();
                     self.notice("Снимок сохранён.");
                 }
@@ -2406,24 +2516,40 @@ fn region_cursor(handle: RegionHandle) -> windows_sys::core::PCWSTR {
         RegionHandle::Corner { .. } => IDC_SIZENESW,
     }
 }
+fn mark_cursor(handle: MarkHandle) -> windows_sys::core::PCWSTR {
+    match handle {
+        MarkHandle::Move => IDC_SIZEALL,
+        MarkHandle::Corner { left, top } => region_cursor(RegionHandle::Corner { left, top }),
+        MarkHandle::Endpoint { .. } => IDC_CROSS,
+    }
+}
 fn mark_bounds(mark: &Mark) -> Rect {
     match mark {
         Mark::Arrow(a, b, _, width) => capture::stroke_bounds(&[*a, *b], *width).inset(-14),
-        Mark::Pen(points, _, width) | Mark::BlurBrush(points, width, _) => {
-            capture::stroke_bounds(points, *width)
-        }
-        Mark::Box(r, _, width) => r.inset(-(*width as i32)),
+        Mark::Line(a, b, _, width) => capture::stroke_bounds(&[*a, *b], *width),
+        Mark::Pen(points, _, width)
+        | Mark::BlurBrush(points, width, _)
+        | Mark::Highlight(points, _, width) => capture::stroke_bounds(points, *width),
+        Mark::Box(r, _, width) | Mark::Ellipse(r, _, width) => r.inset(-(*width as i32)),
         Mark::Blur(r, _) | Mark::Mask(r) => r.inset(-3),
         Mark::Text(p, _, _) => Rect::new(p.x, p.y, 1, 1),
+        Mark::Badge(p, number, _) => {
+            Rect::new(p.x, p.y, 1, 1).inset(-capture::badge_radius(*number))
+        }
     }
 }
 fn set_edit_param(sel: &mut Selection, action: Action, slider: Rect, p: Point) {
     let ratio = ((p.x - slider.x) as f64 / slider.w.max(1) as f64).clamp(0., 1.);
     match action {
-        Action::StrokeWidth if sel.tool == Tool::BlurBrush => {
-            sel.blur_width = (8. + ratio * 152.).round() as u32
+        Action::StrokeWidth => {
+            let (_, _, min, max) = sel.stroke_measure();
+            let value = (f64::from(min) + ratio * f64::from(max - min)).round() as u32;
+            match sel.tool {
+                Tool::BlurBrush => sel.blur_width = value,
+                Tool::Highlight => sel.highlight_width = value,
+                _ => sel.stroke_width = value,
+            }
         }
-        Action::StrokeWidth => sel.stroke_width = (1. + ratio * 29.).round() as u32,
         Action::BlurStrength => {
             sel.blur = (3. + ratio * 37.).round() as u32;
             if let Some(Mark::Blur(_, strength)) =

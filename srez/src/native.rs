@@ -263,6 +263,24 @@ pub fn outline(dc: HDC, r: Rect, c: Color, size: i32) {
     fill(dc, Rect::new(r.x, r.y, size, r.h), c);
     fill(dc, Rect::new(r.right() - size, r.y, size, r.h), c);
 }
+pub fn ellipse(dc: HDC, r: Rect, border: Color, size: i32, face: Option<Color>) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, size, color(border));
+        let brush = face.map_or_else(
+            || GetStockObject(NULL_BRUSH),
+            |c| CreateSolidBrush(color(c)),
+        );
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, brush);
+        Ellipse(dc, r.x, r.y, r.right(), r.bottom());
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        if face.is_some() {
+            DeleteObject(brush);
+        }
+        DeleteObject(pen);
+    }
+}
 pub fn line(dc: HDC, a: Point, b: Point, c: Color, width: i32) {
     unsafe {
         let pen = CreatePen(PS_SOLID, width, color(c));
@@ -319,6 +337,43 @@ pub fn text_on(frame: &mut Frame, p: Point, s: &str, c: Color) {
         label(dib.dc, r.offset(1, 1), s, 21, true, (15, 15, 17), false);
         label(dib.dc, r, s, 21, true, c, false);
         *frame = dib.frame();
+    }
+}
+
+pub fn badge(dc: HDC, area: Rect, number: u32, tint: Color) {
+    let light = u32::from(tint.0) * 299 + u32::from(tint.1) * 587 + u32::from(tint.2) * 114;
+    let ink = if light > 142_000 {
+        (21, 21, 24)
+    } else {
+        (255, 255, 255)
+    };
+    ellipse(dc, area, ink, 1, Some(tint));
+    label(
+        dc,
+        area,
+        &number.to_string(),
+        (area.h / 2).max(1),
+        true,
+        ink,
+        true,
+    );
+}
+
+pub fn badge_on(frame: &mut Frame, p: Point, number: u32, tint: Color) {
+    let radius = crate::capture::badge_radius(number);
+    let area = Rect::new(p.x - radius, p.y - radius, radius * 2, radius * 2);
+    let visible = area.intersect(frame.bounds());
+    if visible.w == 0 || visible.h == 0 {
+        return;
+    }
+    let Some(dib) = Dib::from_frame(&frame.crop(visible)) else {
+        return;
+    };
+    badge(dib.dc, area.offset(-visible.x, -visible.y), number, tint);
+    let tile = dib.frame();
+    for (row, pixels) in tile.data.chunks_exact(tile.w as usize * 4).enumerate() {
+        let at = ((visible.y as usize + row) * frame.w as usize + visible.x as usize) * 4;
+        frame.data[at..at + pixels.len()].copy_from_slice(pixels);
     }
 }
 

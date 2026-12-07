@@ -4,15 +4,21 @@ use crate::ui::{Button, Icon, Style};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 impl App {
+    fn show_repeat_control(&self, sel: &Selection) -> bool {
+        self.last_region.is_some() && !sel.editing() && matches!(sel.mode, Mode::Shot | Mode::Edit)
+    }
+
     pub(super) fn overlay_position(&self, sel: &Selection) -> (Rect, Rect, f32) {
         let width = if sel.editing() {
             664
         } else if sel.mode == Mode::Video {
             550
+        } else if self.show_repeat_control(sel) {
+            490
         } else {
             454
         };
-        let height = if sel.editing() && tool_options(sel.tool) {
+        let height = if sel.editing() {
             94
         } else if sel.mode == Mode::Video {
             145
@@ -79,8 +85,12 @@ impl App {
             }
             for (i, tool) in [
                 Tool::Pen,
+                Tool::Highlight,
+                Tool::Line,
                 Tool::Arrow,
                 Tool::Box,
+                Tool::Ellipse,
+                Tool::Badge,
                 Tool::Text,
                 Tool::BlurBrush,
                 Tool::Blur,
@@ -104,7 +114,7 @@ impl App {
             for (i, color) in capture::COLORS.into_iter().enumerate() {
                 let w = if sel.color == color { 24 } else { 22 };
                 buttons.push(Button::new(
-                    item(312 + i as i32 * 24, 15, w, 24),
+                    item(16 + i as i32 * 24, 59, w, 24),
                     Action::Color(i),
                     "",
                     None,
@@ -112,7 +122,7 @@ impl App {
                 ));
             }
             buttons.push(Button::new(
-                item(435, 9, 32, 36),
+                item(139, 54, 35, 34),
                 Action::CustomColor,
                 "",
                 Some(Icon::Palette),
@@ -214,13 +224,33 @@ impl App {
                     },
                 ),
                 Button::new(
-                    item(if sel.mode == Mode::Video { 506 } else { 410 }, 8, 36, 38),
+                    item(
+                        if sel.mode == Mode::Video {
+                            506
+                        } else if self.show_repeat_control(sel) {
+                            446
+                        } else {
+                            410
+                        },
+                        8,
+                        36,
+                        38,
+                    ),
                     Action::Close,
                     "",
                     Some(Icon::Close),
                     Style::Plain,
                 ),
             ]);
+            if self.show_repeat_control(sel) {
+                buttons.push(Button::new(
+                    item(410, 8, 34, 38),
+                    Action::RepeatShot,
+                    "",
+                    Some(Icon::Repeat),
+                    Style::Plain,
+                ));
+            }
             if sel.mode == Mode::Video {
                 buttons.extend([
                     Button::new(
@@ -319,10 +349,13 @@ impl App {
     pub(super) fn editor_slider(tool: Tool, panel: Rect, sf: f32, action: Action) -> Option<Rect> {
         let s = |x| ui::scale(sf, x);
         let (x, w) = match (tool, action) {
-            (Tool::BlurBrush, Action::StrokeWidth) => (130, 120),
-            (Tool::BlurBrush, Action::BlurStrength) => (432, 120),
-            (Tool::Blur, Action::BlurStrength) => (132, 389),
-            (Tool::Pen | Tool::Arrow | Tool::Box, Action::StrokeWidth) => (132, 389),
+            (Tool::BlurBrush, Action::StrokeWidth) => (290, 76),
+            (Tool::BlurBrush, Action::BlurStrength) => (519, 84),
+            (Tool::Blur, Action::BlurStrength) => (300, 284),
+            (
+                Tool::Pen | Tool::Highlight | Tool::Line | Tool::Arrow | Tool::Box | Tool::Ellipse,
+                Action::StrokeWidth,
+            ) => (300, 284),
             _ => return None,
         };
         Some(Rect::new(panel.x + s(x), panel.y + s(59), s(w), s(25)))
@@ -589,7 +622,7 @@ impl App {
         }
     }
 
-    fn paint_overlay(&self, dc: HDC, sel: &Selection, _dirty: Rect) {
+    fn paint_overlay(&self, dc: HDC, sel: &Selection, dirty: Rect) {
         let sf = sel.scale;
         let s = |x| ui::scale(sf, x);
         let area = sel.shot.bounds();
@@ -617,7 +650,7 @@ impl App {
         if target.w > 1 && target.h > 1 {
             outline(dc, target, ACCENT, s(2).max(1));
             if let Some(mark) = sel.drawing.as_ref() {
-                draw_mark_preview(dc, mark, sel);
+                draw_mark_preview(dc, mark, sel, dirty);
             }
             let shape = sel.editable_shape();
             if let Some(Mark::Blur(r, _)) = sel
@@ -645,25 +678,41 @@ impl App {
                     }
                 }
             }
-            if let Some((_, rect)) = shape {
-                let rect = sel.project_rect(rect);
+            if let Some((_, geometry)) = shape {
                 let dark = (28, 29, 33);
                 let light = srez_ui::WHITE;
                 let size = s(7).max(5);
+                let handle = |p: Point| {
+                    round(
+                        dc,
+                        Rect::new(p.x - size / 2, p.y - size / 2, size, size),
+                        s(2),
+                        light,
+                        dark,
+                    );
+                };
                 unsafe {
                     let saved = SaveDC(dc);
                     let visible = target.inset(-size);
                     IntersectClipRect(dc, visible.x, visible.y, visible.right(), visible.bottom());
-                    outline(dc, rect.inset(-2), dark, 1);
-                    outline(dc, rect.inset(-1), light, 1);
-                    for (p, _) in capture::corners(rect) {
-                        round(
-                            dc,
-                            Rect::new(p.x - size / 2, p.y - size / 2, size, size),
-                            s(2),
-                            light,
-                            dark,
-                        );
+                    match sel.project_geometry(geometry) {
+                        MarkGeometry::Area(rect) => {
+                            outline(dc, rect.inset(-2), dark, 1);
+                            outline(dc, rect.inset(-1), light, 1);
+                            for (p, _) in capture::corners(rect) {
+                                handle(p);
+                            }
+                        }
+                        MarkGeometry::Segment(a, b) => {
+                            handle(a);
+                            handle(b);
+                        }
+                        MarkGeometry::Badge(p, radius) => {
+                            let rect =
+                                Rect::new(p.x - radius, p.y - radius, radius * 2, radius * 2);
+                            ellipse(dc, rect.inset(-2), dark, 1, None);
+                            ellipse(dc, rect.inset(-1), light, 1, None);
+                        }
                     }
                     RestoreDC(dc, saved);
                 }
@@ -736,7 +785,7 @@ impl App {
         if sel.editing() {
             fill(
                 dc,
-                Rect::new(panel.x + s(306), panel.y + s(14), 1, s(25)),
+                Rect::new(panel.x + s(14), panel.y + s(49), panel.w - s(28), 1),
                 srez_ui::RULE,
             );
             fill(
@@ -748,8 +797,8 @@ impl App {
                 outline(
                     dc,
                     Rect::new(
-                        panel.x + s(314 + index as i32 * 24),
-                        panel.y + s(17),
+                        panel.x + s(18 + index as i32 * 24),
+                        panel.y + s(61),
                         s(20),
                         s(20),
                     ),
@@ -757,29 +806,26 @@ impl App {
                     1,
                 );
             }
-            let color_preview = Rect::new(panel.x + s(441), panel.y + s(38), s(19), s(3));
+            let color_preview = Rect::new(panel.x + s(147), panel.y + s(81), s(19), s(3));
             fill(dc, color_preview, sel.color);
+            let (stroke_label, stroke, stroke_min, stroke_max) = sel.stroke_measure();
             for (action, name, value, min, max) in [
                 (
                     Action::StrokeWidth,
-                    if sel.tool == Tool::BlurBrush {
-                        "Размер кисти"
-                    } else {
-                        "Толщина"
-                    },
-                    sel.brush_size(),
-                    if sel.tool == Tool::BlurBrush { 8 } else { 1 },
-                    if sel.tool == Tool::BlurBrush { 160 } else { 30 },
+                    stroke_label,
+                    stroke,
+                    stroke_min,
+                    stroke_max,
                 ),
                 (Action::BlurStrength, "Размытие", sel.blur, 3, 40),
             ] {
                 if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
-                    let title = Rect::new(track.x - s(111), track.y, s(103), track.h);
+                    let title = Rect::new(track.x - s(102), track.y, s(99), track.h);
                     label(dc, title, name, s(13), false, srez_ui::INK, false);
                     ui::light_slider(dc, track, (value - min) as f64 / (max - min) as f64, sf);
                     label(
                         dc,
-                        Rect::new(track.right() + s(8), track.y, s(60), track.h),
+                        Rect::new(track.right() + s(8), track.y, s(49), track.h),
                         &format!("{} px", value),
                         s(12),
                         false,
@@ -791,6 +837,7 @@ impl App {
         }
         let caption = ui::hit(&buttons, sel.hover).and_then(|action| match action {
             Action::Edit => Some("Снимок с разметкой"),
+            Action::RepeatShot => Some("Снять ту же область · R"),
             Action::MovePanel => Some("Перетащить панель"),
             Action::MoveRegion => Some("Переместить область · Пробел"),
             Action::Start => Some("Начать запись · Enter"),
@@ -1011,7 +1058,7 @@ fn stamp(time: f64, tenths: bool) -> String {
         format!("{minutes:02}:{seconds:02}")
     }
 }
-fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection) {
+fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection, dirty: Rect) {
     let point = |p| sel.project_point(p);
     let scale = sel.image_scale().0;
     let width = |w: u32| (w as f32 * scale).round().max(1.) as i32;
@@ -1021,6 +1068,28 @@ fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection) {
                 line(dc, point(pair[0]), point(pair[1]), *c, width(*w));
             }
         }
+        Mark::Highlight(..) => {
+            if let Some(base) = &sel.rendered {
+                let viewport = dirty.intersect(sel.target);
+                if viewport.w == 0 || viewport.h == 0 {
+                    return;
+                }
+                let pixels = Rect::between(
+                    sel.edit_point(Point::new(viewport.x, viewport.y)),
+                    sel.edit_point(Point::new(viewport.right(), viewport.bottom())),
+                )
+                .inset(-2);
+                let area = pixels.intersect(mark_bounds(mark)).intersect(base.bounds());
+                if area.w > 0 && area.h > 0 {
+                    let mut tile = base.crop(area);
+                    let mut draft = mark.clone();
+                    draft.translate(-area.x, -area.y);
+                    capture::paint_mark(&mut tile, &draft);
+                    blit(dc, &tile, sel.project_rect(area));
+                }
+            }
+        }
+        Mark::Line(a, b, c, w) => line(dc, point(*a), point(*b), *c, width(*w)),
         Mark::Arrow(a, b, c, w) => {
             let (a, b) = (point(*a), point(*b));
             line(dc, a, b, *c, width(*w));
@@ -1048,6 +1117,22 @@ fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection) {
                 outline(dc, sel.project_rect(*r), *c, width(*w));
             }
         }
+        Mark::Ellipse(r, c, w) => {
+            if r.w > 1 && r.h > 1 {
+                ellipse(dc, sel.project_rect(*r), *c, width(*w), None);
+            }
+        }
+        Mark::Badge(p, number, tint) => {
+            let radius = capture::badge_radius(*number);
+            let area = Rect::new(p.x - radius, p.y - radius, radius * 2, radius * 2);
+            unsafe {
+                let saved = SaveDC(dc);
+                let target = sel.target;
+                IntersectClipRect(dc, target.x, target.y, target.right(), target.bottom());
+                badge(dc, sel.project_rect(area), *number, *tint);
+                RestoreDC(dc, saved);
+            }
+        }
         Mark::Blur(r, _) | Mark::Mask(r) => {
             if r.w > 1 && r.h > 1 {
                 outline(dc, sel.project_rect(*r), ACCENT, 2);
@@ -1070,11 +1155,4 @@ fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection) {
         }
         Mark::Text(..) => {}
     }
-}
-
-fn tool_options(tool: Tool) -> bool {
-    matches!(
-        tool,
-        Tool::Pen | Tool::Arrow | Tool::Box | Tool::Blur | Tool::BlurBrush
-    )
 }

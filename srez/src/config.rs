@@ -96,6 +96,7 @@ pub struct Config {
     #[serde(default)]
     pub editing_version: u32,
     pub stroke_width: u32,
+    pub highlight_width: u32,
     pub blur_width: u32,
     pub blur_strength: u32,
     #[serde(default)]
@@ -128,6 +129,7 @@ impl Default for Config {
             remember_mode: true,
             editing_version: 1,
             stroke_width: 4,
+            highlight_width: 22,
             blur_width: 44,
             blur_strength: 15,
             palette_version: 1,
@@ -183,6 +185,7 @@ impl Config {
             .filter(|key| key.allowed() && *key != config.capture);
         config.fps = if config.fps == 60 { 60 } else { 30 };
         config.stroke_width = config.stroke_width.clamp(1, 30);
+        config.highlight_width = config.highlight_width.clamp(8, 80);
         config.blur_width = config.blur_width.clamp(8, 160);
         config.blur_strength = config.blur_strength.clamp(3, 40);
         if config.editing_version == 0 {

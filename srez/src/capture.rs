@@ -62,10 +62,124 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionHandle {
     Move,
     Corner { left: bool, top: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkGeometry {
+    Area(Rect),
+    Segment(Point, Point),
+    Badge(Point, i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkHandle {
+    Move,
+    Corner { left: bool, top: bool },
+    Endpoint { start: bool },
+}
+
+impl MarkGeometry {
+    pub fn hit(self, point: Point, edge: i32) -> Option<MarkHandle> {
+        match self {
+            Self::Area(rect) => rectangle_handle(rect, point, edge).map(|handle| match handle {
+                RegionHandle::Move => MarkHandle::Move,
+                RegionHandle::Corner { left, top } => MarkHandle::Corner { left, top },
+            }),
+            Self::Segment(a, b) => {
+                for (p, start) in [(a, true), (b, false)] {
+                    if (p.x - point.x).abs() <= edge && (p.y - point.y).abs() <= edge {
+                        return Some(MarkHandle::Endpoint { start });
+                    }
+                }
+                let (dx, dy) = (f64::from(b.x - a.x), f64::from(b.y - a.y));
+                let (x, y) = (f64::from(point.x - a.x), f64::from(point.y - a.y));
+                let length_squared = dx * dx + dy * dy;
+                let projection = ((x * dx + y * dy) / length_squared.max(1.)).clamp(0., 1.);
+                ((x - dx * projection).hypot(y - dy * projection) <= f64::from(edge))
+                    .then_some(MarkHandle::Move)
+            }
+            Self::Badge(center, radius) => (f64::from(point.x - center.x)
+                .hypot(f64::from(point.y - center.y))
+                <= f64::from(radius + 2))
+            .then_some(MarkHandle::Move),
+        }
+    }
+
+    pub fn adjusted(self, handle: MarkHandle, dx: i32, dy: i32, bounds: Rect) -> Self {
+        let inside = |p: Point| {
+            Point::new(
+                (p.x + dx).clamp(bounds.x.min(p.x), (bounds.right() - 1).max(p.x)),
+                (p.y + dy).clamp(bounds.y.min(p.y), (bounds.bottom() - 1).max(p.y)),
+            )
+        };
+        match (self, handle) {
+            (Self::Area(rect), MarkHandle::Move | MarkHandle::Corner { .. }) => {
+                let x = bounds.x.min(rect.x);
+                let y = bounds.y.min(rect.y);
+                let limits = Rect::new(
+                    x,
+                    y,
+                    bounds.right().max(rect.right()) - x,
+                    bounds.bottom().max(rect.bottom()) - y,
+                );
+                let handle = match handle {
+                    MarkHandle::Corner { left, top } => RegionHandle::Corner { left, top },
+                    _ => RegionHandle::Move,
+                };
+                Self::Area(adjust_rectangle(rect, handle, dx, dy, limits, 2))
+            }
+            (Self::Segment(a, b), MarkHandle::Endpoint { start: true }) => {
+                Self::Segment(inside(a), b)
+            }
+            (Self::Segment(a, b), MarkHandle::Endpoint { start: false }) => {
+                Self::Segment(a, inside(b))
+            }
+            (Self::Segment(a, b), MarkHandle::Move) => {
+                let r = Rect::between(a, b);
+                let dx = dx.clamp(
+                    (bounds.x - r.x).min(0),
+                    (bounds.right() - 1 - r.right()).max(0),
+                );
+                let dy = dy.clamp(
+                    (bounds.y - r.y).min(0),
+                    (bounds.bottom() - 1 - r.bottom()).max(0),
+                );
+                Self::Segment(
+                    Point::new(a.x + dx, a.y + dy),
+                    Point::new(b.x + dx, b.y + dy),
+                )
+            }
+            (Self::Badge(p, radius), MarkHandle::Move) => Self::Badge(inside(p), radius),
+            _ => self,
+        }
+    }
+}
+
+pub fn snapped_segment(origin: Point, end: Point) -> Point {
+    let (dx, dy) = (end.x - origin.x, end.y - origin.y);
+    if dy.abs() as f64 <= 0.414 * dx.abs() as f64 {
+        return Point::new(end.x, origin.y);
+    }
+    if dx.abs() as f64 <= 0.414 * dy.abs() as f64 {
+        return Point::new(origin.x, end.y);
+    }
+    let side = dx.abs().min(dy.abs());
+    Point::new(origin.x + dx.signum() * side, origin.y + dy.signum() * side)
+}
+
+pub fn square_between(origin: Point, end: Point) -> Rect {
+    let side = (end.x - origin.x).abs().min((end.y - origin.y).abs());
+    Rect::between(
+        origin,
+        Point::new(
+            origin.x + (end.x - origin.x).signum() * side,
+            origin.y + (end.y - origin.y).signum() * side,
+        ),
+    )
 }
 
 pub fn corners(rect: Rect) -> [(Point, RegionHandle); 4] {
@@ -201,8 +315,12 @@ impl Frame {
 #[derive(Clone)]
 pub enum Mark {
     Pen(Vec<Point>, Color, u32),
+    Highlight(Vec<Point>, Color, u32),
+    Line(Point, Point, Color, u32),
     Arrow(Point, Point, Color, u32),
     Box(Rect, Color, u32),
+    Ellipse(Rect, Color, u32),
+    Badge(Point, u32, Color),
     Text(Point, String, Color),
     Blur(Rect, u32),
     BlurBrush(Vec<Point>, u32, u32),
@@ -212,14 +330,40 @@ pub enum Mark {
 impl Mark {
     pub fn rectangle(&self) -> Option<Rect> {
         match self {
-            Self::Box(rect, ..) | Self::Blur(rect, ..) | Self::Mask(rect) => Some(*rect),
+            Self::Box(rect, ..)
+            | Self::Ellipse(rect, ..)
+            | Self::Blur(rect, ..)
+            | Self::Mask(rect) => Some(*rect),
             _ => None,
         }
     }
 
     pub fn set_rectangle(&mut self, area: Rect) {
-        if let Self::Box(rect, ..) | Self::Blur(rect, ..) | Self::Mask(rect) = self {
+        if let Self::Box(rect, ..)
+        | Self::Ellipse(rect, ..)
+        | Self::Blur(rect, ..)
+        | Self::Mask(rect) = self
+        {
             *rect = area;
+        }
+    }
+
+    pub fn geometry(&self) -> Option<MarkGeometry> {
+        match self {
+            Self::Line(a, b, ..) | Self::Arrow(a, b, ..) => Some(MarkGeometry::Segment(*a, *b)),
+            Self::Badge(p, number, _) => Some(MarkGeometry::Badge(*p, badge_radius(*number))),
+            _ => self.rectangle().map(MarkGeometry::Area),
+        }
+    }
+
+    pub fn set_geometry(&mut self, geometry: MarkGeometry) {
+        match (self, geometry) {
+            (mark, MarkGeometry::Area(rect)) => mark.set_rectangle(rect),
+            (Self::Line(a, b, ..) | Self::Arrow(a, b, ..), MarkGeometry::Segment(start, end)) => {
+                (*a, *b) = (start, end);
+            }
+            (Self::Badge(p, ..), MarkGeometry::Badge(center, _)) => *p = center,
+            _ => {}
         }
     }
 
@@ -229,26 +373,34 @@ impl Mark {
             point.y += y;
         };
         match self {
-            Self::Pen(points, ..) | Self::BlurBrush(points, ..) => {
+            Self::Pen(points, ..) | Self::BlurBrush(points, ..) | Self::Highlight(points, ..) => {
                 points.iter_mut().for_each(shift)
             }
-            Self::Arrow(a, b, ..) => {
+            Self::Arrow(a, b, ..) | Self::Line(a, b, ..) => {
                 shift(a);
                 shift(b);
             }
-            Self::Box(rect, ..) | Self::Blur(rect, ..) | Self::Mask(rect) => {
-                *rect = rect.offset(x, y)
-            }
-            Self::Text(point, ..) => shift(point),
+            Self::Box(rect, ..)
+            | Self::Ellipse(rect, ..)
+            | Self::Blur(rect, ..)
+            | Self::Mask(rect) => *rect = rect.offset(x, y),
+            Self::Text(point, ..) | Self::Badge(point, ..) => shift(point),
         }
     }
 }
 
-pub fn latest_editable_mark(marks: &[Mark]) -> Option<(usize, Rect)> {
-    let index = marks
-        .iter()
-        .rposition(|mark| !matches!(mark, Mark::Pen(..) | Mark::BlurBrush(..)))?;
-    Some((index, marks[index].rectangle()?))
+pub fn badge_radius(number: u32) -> i32 {
+    16 + (number.max(1).ilog10() as i32).saturating_sub(1) * 4
+}
+
+pub fn latest_editable_mark(marks: &[Mark]) -> Option<(usize, MarkGeometry)> {
+    let index = marks.iter().rposition(|mark| {
+        !matches!(
+            mark,
+            Mark::Pen(..) | Mark::BlurBrush(..) | Mark::Highlight(..)
+        )
+    })?;
+    Some((index, marks[index].geometry()?))
 }
 
 pub type Color = (u8, u8, u8);
@@ -283,11 +435,11 @@ pub fn paint_mark(frame: &mut Frame, mark: &Mark) {
                 }
             }
         }
-        Mark::Text(..) => {}
+        Mark::Text(..) | Mark::Badge(..) => {}
         _ => {
             let mut path = PathBuilder::new();
             let (color, width) = match mark {
-                Mark::Pen(points, color, width) => {
+                Mark::Pen(points, color, width) | Mark::Highlight(points, color, width) => {
                     let Some(first) = points.first() else { return };
                     path.move_to(first.x as f32, first.y as f32);
                     for p in points {
@@ -296,6 +448,11 @@ pub fn paint_mark(frame: &mut Frame, mark: &Mark) {
                     if points.len() == 1 {
                         path.line_to(first.x as f32 + 0.1, first.y as f32);
                     }
+                    (*color, *width)
+                }
+                Mark::Line(a, b, color, width) => {
+                    path.move_to(a.x as f32, a.y as f32);
+                    path.line_to(b.x as f32, b.y as f32);
                     (*color, *width)
                 }
                 Mark::Arrow(a, b, color, width) => {
@@ -321,14 +478,18 @@ pub fn paint_mark(frame: &mut Frame, mark: &Mark) {
                     );
                     (*color, *width)
                 }
-                Mark::Box(rect, color, width) => {
+                Mark::Box(rect, color, width) | Mark::Ellipse(rect, color, width) => {
                     if let Some(rect) = tiny_skia::Rect::from_xywh(
                         rect.x as f32,
                         rect.y as f32,
                         rect.w as f32,
                         rect.h as f32,
                     ) {
-                        path.push_rect(rect);
+                        if matches!(mark, Mark::Ellipse(..)) {
+                            path.push_oval(rect);
+                        } else {
+                            path.push_rect(rect);
+                        }
                     }
                     (*color, *width)
                 }
@@ -341,7 +502,12 @@ pub fn paint_mark(frame: &mut Frame, mark: &Mark) {
                 return;
             };
             let mut paint = Paint::default();
-            paint.set_color_rgba8(color.2, color.1, color.0, 255);
+            let alpha = if matches!(mark, Mark::Highlight(..)) {
+                105
+            } else {
+                255
+            };
+            paint.set_color_rgba8(color.2, color.1, color.0, alpha);
             let stroke = Stroke {
                 width: width as f32,
                 line_cap: LineCap::Round,
@@ -585,17 +751,103 @@ mod tests {
         let mut marks = vec![Mark::Box(rect, COLORS[0], 3)];
         marks.push(Mark::Pen(vec![], COLORS[1], 3));
         marks.push(Mark::BlurBrush(vec![], 12, 8));
-        assert_eq!(latest_editable_mark(&marks), Some((0, rect)));
+        assert_eq!(
+            latest_editable_mark(&marks),
+            Some((0, MarkGeometry::Area(rect)))
+        );
         marks[0].set_rectangle(newer);
-        assert_eq!(latest_editable_mark(&marks), Some((0, newer)));
+        assert_eq!(
+            latest_editable_mark(&marks),
+            Some((0, MarkGeometry::Area(newer)))
+        );
         marks.push(Mark::Blur(rect, 5));
-        assert_eq!(latest_editable_mark(&marks), Some((3, rect)));
+        assert_eq!(
+            latest_editable_mark(&marks),
+            Some((3, MarkGeometry::Area(rect)))
+        );
         marks.push(Mark::Mask(newer));
-        assert_eq!(latest_editable_mark(&marks), Some((4, newer)));
+        assert_eq!(
+            latest_editable_mark(&marks),
+            Some((4, MarkGeometry::Area(newer)))
+        );
         marks.push(Mark::Text(Point::default(), "test".into(), COLORS[2]));
         assert_eq!(latest_editable_mark(&marks), None);
         marks.pop();
-        assert_eq!(latest_editable_mark(&marks), Some((4, newer)));
+        assert_eq!(
+            latest_editable_mark(&marks),
+            Some((4, MarkGeometry::Area(newer)))
+        );
+    }
+
+    #[test]
+    fn straight_marks_move_as_a_unit_or_by_one_endpoint_across_a_highlight() {
+        let a = Point::new(10, 10);
+        let b = Point::new(70, 10);
+        let marks = [
+            Mark::Line(a, b, COLORS[0], 3),
+            Mark::Highlight(vec![Point::new(24, 44)], COLORS[1], 16),
+        ];
+        let (index, line) = latest_editable_mark(&marks).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(line.hit(Point::new(40, 12), 5), Some(MarkHandle::Move));
+        assert_eq!(line.hit(Point::new(40, 30), 5), None);
+        let bounds = Rect::new(0, 0, 100, 100);
+        assert_eq!(
+            line.adjusted(MarkHandle::Move, 100, -90, bounds),
+            MarkGeometry::Segment(Point::new(39, 0), Point::new(99, 0))
+        );
+        let handle = line.hit(b, 5).unwrap();
+        assert_eq!(
+            line.adjusted(handle, -40, 15, bounds),
+            MarkGeometry::Segment(a, Point::new(30, 25))
+        );
+    }
+
+    #[test]
+    fn snaps_round_shapes_and_segments_in_any_drag_direction() {
+        let origin = Point::new(50, 50);
+        assert_eq!(
+            square_between(origin, Point::new(10, 80)),
+            Rect::new(20, 50, 30, 30)
+        );
+        assert_eq!(
+            snapped_segment(origin, Point::new(10, 45)),
+            Point::new(10, 50)
+        );
+        assert_eq!(
+            snapped_segment(origin, Point::new(56, 20)),
+            Point::new(50, 20)
+        );
+        assert_eq!(
+            snapped_segment(origin, Point::new(10, 80)),
+            Point::new(20, 80)
+        );
+    }
+
+    #[test]
+    fn ellipse_preserves_its_interior_and_highlighter_blends_over_the_image() {
+        let mut frame = Frame::new(80, 60);
+        frame.data.fill(255);
+        let pixel = |frame: &Frame, x: usize, y: usize| {
+            let at = (y * 80 + x) * 4;
+            <[u8; 4]>::try_from(&frame.data[at..at + 4]).unwrap()
+        };
+        paint_mark(
+            &mut frame,
+            &Mark::Ellipse(Rect::new(20, 10, 40, 30), (255, 0, 0), 4),
+        );
+        assert_eq!(pixel(&frame, 40, 25), [255, 255, 255, 255]);
+        assert_eq!(pixel(&frame, 40, 10), [0, 0, 255, 255]);
+        paint_mark(
+            &mut frame,
+            &Mark::Highlight(
+                vec![Point::new(10, 50), Point::new(65, 50)],
+                (255, 255, 0),
+                8,
+            ),
+        );
+        assert_eq!(pixel(&frame, 40, 50), [150, 255, 255, 255]);
+        assert_eq!(pixel(&frame, 40, 58), [255, 255, 255, 255]);
     }
 
     #[test]

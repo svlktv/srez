@@ -7,8 +7,12 @@ use windows_sys::Win32::Graphics::Gdi::HDC;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Pen,
+    Highlight,
+    Line,
     Arrow,
     Box,
+    Ellipse,
+    Badge,
     Text,
     Blur,
     BlurBrush,
@@ -18,8 +22,12 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pen => "Перо",
-            Self::Arrow => "Стрелка",
-            Self::Box => "Рамка",
+            Self::Highlight => "Маркер",
+            Self::Line => "Линия · Shift — 45°",
+            Self::Arrow => "Стрелка · Shift — 45°",
+            Self::Box => "Рамка · Shift — квадрат",
+            Self::Ellipse => "Эллипс · Shift — круг",
+            Self::Badge => "Нумерация шагов",
             Self::Text => "Текст",
             Self::Blur => "Размытие области",
             Self::BlurBrush => "Кисть блюра",
@@ -32,8 +40,12 @@ pub enum Icon {
     Shot,
     Video,
     Pen,
+    Highlight,
+    Line,
     Arrow,
     Box,
+    Ellipse,
+    Badge,
     Text,
     Blur,
     BlurBrush,
@@ -42,6 +54,7 @@ pub enum Icon {
     Copy,
     Save,
     Undo,
+    Repeat,
     Close,
     Mic,
     Sound,
@@ -58,8 +71,12 @@ impl From<Tool> for Icon {
     fn from(tool: Tool) -> Self {
         match tool {
             Tool::Pen => Self::Pen,
+            Tool::Highlight => Self::Highlight,
+            Tool::Line => Self::Line,
             Tool::Arrow => Self::Arrow,
             Tool::Box => Self::Box,
+            Tool::Ellipse => Self::Ellipse,
+            Tool::Badge => Self::Badge,
             Tool::Text => Self::Text,
             Tool::Blur => Self::Blur,
             Tool::BlurBrush => Self::BlurBrush,
@@ -71,6 +88,7 @@ impl From<Tool> for Icon {
 pub enum Action {
     Close,
     Shot,
+    RepeatShot,
     Edit,
     Video,
     Scroll,
@@ -271,7 +289,21 @@ pub fn draw_icon(dc: HDC, icon: Icon, r: Rect, ink: Color, background: Color) {
             mark(&mut canvas, &[(5., 19.), (19., 5.)]);
             mark(&mut canvas, &[(10., 5.), (19., 5.), (19., 14.)]);
         }
+        Icon::Line => mark(&mut canvas, &[(5., 19.), (19., 5.)]),
         Icon::Box => canvas.rounded(Area(4, 5, 16, 14), 2., background, Some(ink)),
+        Icon::Ellipse => canvas.rounded(Area(4, 6, 16, 12), 6., background, Some(ink)),
+        Icon::Badge => {
+            canvas.rounded(Area(4, 4, 16, 16), 8., background, Some(ink));
+            mark(&mut canvas, &[(10., 10.), (12., 8.), (12., 16.)]);
+        }
+        Icon::Highlight => {
+            mark(
+                &mut canvas,
+                &[(4., 16.), (13., 7.), (17., 11.), (8., 20.), (4., 16.)],
+            );
+            mark(&mut canvas, &[(12., 8.), (16., 4.), (20., 8.), (16., 12.)]);
+            mark(&mut canvas, &[(4., 20.), (7., 20.)]);
+        }
         Icon::Text => {
             mark(&mut canvas, &[(5., 6.), (19., 6.)]);
             mark(&mut canvas, &[(12., 6.), (12., 18.)]);
@@ -360,6 +392,11 @@ pub fn draw_icon(dc: HDC, icon: Icon, r: Rect, ink: Color, background: Color) {
                 &mut canvas,
                 &[(4., 10.), (14., 10.), (17.5, 11.), (19., 13.5), (19., 18.)],
             );
+        }
+        Icon::Repeat => {
+            canvas.rounded(Area(5, 6, 14, 12), 2., background, Some(ink));
+            mark(&mut canvas, &[(10., 4.), (13., 6.), (10., 8.)]);
+            mark(&mut canvas, &[(14., 16.), (11., 18.), (14., 20.)]);
         }
         Icon::Close => {
             mark(&mut canvas, &[(6.5, 6.5), (17.5, 17.5)]);
