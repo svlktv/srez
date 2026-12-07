@@ -68,7 +68,37 @@ pub enum RegionHandle {
     Corner { left: bool, top: bool },
 }
 
+pub fn corners(rect: Rect) -> [(Point, RegionHandle); 4] {
+    [(true, true), (true, false), (false, true), (false, false)].map(|(left, top)| {
+        let x = if left { rect.x } else { rect.right() };
+        let y = if top { rect.y } else { rect.bottom() };
+        (Point::new(x, y), RegionHandle::Corner { left, top })
+    })
+}
+
+pub fn rectangle_handle(rect: Rect, point: Point, tolerance: i32) -> Option<RegionHandle> {
+    let edge = tolerance.min(rect.w / 3).min(rect.h / 3).max(1);
+    for (corner, handle) in corners(rect) {
+        if (point.x - corner.x).abs() <= edge && (point.y - corner.y).abs() <= edge {
+            return Some(handle);
+        }
+    }
+    (rect.inset(-edge).contains(point) && !rect.inset(edge).contains(point))
+        .then_some(RegionHandle::Move)
+}
+
 pub fn adjust_region(origin: Rect, handle: RegionHandle, dx: i32, dy: i32, bounds: Rect) -> Rect {
+    adjust_rectangle(origin, handle, dx, dy, bounds, 16)
+}
+
+pub fn adjust_rectangle(
+    origin: Rect,
+    handle: RegionHandle,
+    dx: i32,
+    dy: i32,
+    bounds: Rect,
+    min_size: i32,
+) -> Rect {
     if handle == RegionHandle::Move {
         return Rect::new(
             (origin.x + dx).clamp(bounds.x, (bounds.right() - origin.w).max(bounds.x)),
@@ -80,8 +110,8 @@ pub fn adjust_region(origin: Rect, handle: RegionHandle, dx: i32, dy: i32, bound
     let RegionHandle::Corner { left, top } = handle else {
         unreachable!()
     };
-    let min_w = origin.w.min(16);
-    let min_h = origin.h.min(16);
+    let min_w = origin.w.min(min_size);
+    let min_h = origin.h.min(min_size);
     let (x, right) = if left {
         (
             (origin.x + dx).clamp(bounds.x, origin.right() - min_w),
@@ -180,6 +210,19 @@ pub enum Mark {
 }
 
 impl Mark {
+    pub fn rectangle(&self) -> Option<Rect> {
+        match self {
+            Self::Box(rect, ..) | Self::Blur(rect, ..) | Self::Mask(rect) => Some(*rect),
+            _ => None,
+        }
+    }
+
+    pub fn set_rectangle(&mut self, area: Rect) {
+        if let Self::Box(rect, ..) | Self::Blur(rect, ..) | Self::Mask(rect) = self {
+            *rect = area;
+        }
+    }
+
     pub fn translate(&mut self, x: i32, y: i32) {
         let shift = |point: &mut Point| {
             point.x += x;
@@ -199,6 +242,13 @@ impl Mark {
             Self::Text(point, ..) => shift(point),
         }
     }
+}
+
+pub fn latest_editable_mark(marks: &[Mark]) -> Option<(usize, Rect)> {
+    let index = marks
+        .iter()
+        .rposition(|mark| !matches!(mark, Mark::Pen(..) | Mark::BlurBrush(..)))?;
+    Some((index, marks[index].rectangle()?))
 }
 
 pub type Color = (u8, u8, u8);
@@ -223,6 +273,9 @@ pub fn paint_mark(frame: &mut Frame, mark: &Mark) {
         Mark::BlurBrush(points, width, radius) => blur_brush(frame, points, *width, *radius),
         Mark::Mask(rect) => {
             let rect = frame.bounds().intersect(*rect);
+            if rect.w == 0 || rect.h == 0 {
+                return;
+            }
             for y in rect.y..rect.bottom() {
                 let row = ((y * frame.w + rect.x) * 4) as usize;
                 for p in frame.data[row..row + rect.w as usize * 4].chunks_exact_mut(4) {
@@ -523,6 +576,51 @@ mod tests {
             bounds,
         );
         assert_eq!(resized, Rect::new(-36, 100, 16, 150));
+    }
+
+    #[test]
+    fn rectangle_remains_editable_through_brush_strokes_until_the_next_object() {
+        let rect = Rect::new(8, 10, 30, 20);
+        let newer = Rect::new(14, 16, 9, 12);
+        let mut marks = vec![Mark::Box(rect, COLORS[0], 3)];
+        marks.push(Mark::Pen(vec![], COLORS[1], 3));
+        marks.push(Mark::BlurBrush(vec![], 12, 8));
+        assert_eq!(latest_editable_mark(&marks), Some((0, rect)));
+        marks[0].set_rectangle(newer);
+        assert_eq!(latest_editable_mark(&marks), Some((0, newer)));
+        marks.push(Mark::Blur(rect, 5));
+        assert_eq!(latest_editable_mark(&marks), Some((3, rect)));
+        marks.push(Mark::Mask(newer));
+        assert_eq!(latest_editable_mark(&marks), Some((4, newer)));
+        marks.push(Mark::Text(Point::default(), "test".into(), COLORS[2]));
+        assert_eq!(latest_editable_mark(&marks), None);
+        marks.pop();
+        assert_eq!(latest_editable_mark(&marks), Some((4, newer)));
+    }
+
+    #[test]
+    fn rectangle_edge_moves_corners_resize_and_interior_can_start_a_new_mark() {
+        let rect = Rect::new(10, 10, 40, 30);
+        let bounds = Rect::new(0, 0, 80, 80);
+        assert!(rectangle_handle(rect, Point::new(30, 25), 5).is_none());
+        let edge = rectangle_handle(rect, Point::new(30, 10), 5).unwrap();
+        assert_eq!(
+            adjust_rectangle(rect, edge, 100, 10, bounds, 2),
+            Rect::new(40, 20, 40, 30)
+        );
+        let corner = rectangle_handle(rect, Point::new(50, 40), 5).unwrap();
+        assert_eq!(
+            adjust_rectangle(rect, corner, -80, -80, bounds, 2),
+            Rect::new(10, 10, 2, 2)
+        );
+    }
+
+    #[test]
+    fn mask_outside_the_crop_does_not_change_pixels() {
+        let mut frame = Frame::new(80, 40);
+        let original = frame.data.clone();
+        paint_mark(&mut frame, &Mark::Mask(Rect::new(240, 32, 20, 20)));
+        assert_eq!(frame.data, original);
     }
 
     #[test]

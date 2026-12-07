@@ -60,6 +60,7 @@ struct Selection {
     target: Rect,
     anchor: Option<Point>,
     region_drag: Option<RegionDrag>,
+    shape_drag: Option<ShapeDrag>,
     move_region: bool,
     live_blur: Option<LiveBlur>,
     drag_monitor: Rect,
@@ -85,6 +86,25 @@ struct RegionDrag {
     region: Rect,
     pointer: Point,
     handle: RegionHandle,
+}
+
+#[derive(Clone, Copy)]
+struct ShapeDrag {
+    index: usize,
+    rect: RegionDrag,
+}
+
+enum EditHandle {
+    Region(RegionHandle),
+    Shape(usize, Rect, RegionHandle),
+}
+
+impl EditHandle {
+    fn handle(self) -> RegionHandle {
+        match self {
+            Self::Region(handle) | Self::Shape(_, _, handle) => handle,
+        }
+    }
 }
 
 impl Selection {
@@ -114,6 +134,7 @@ impl Selection {
         self.drawing = None;
         self.live_blur = None;
         self.region_drag = None;
+        self.shape_drag = None;
         self.move_region = false;
         self.blur_selection = None;
     }
@@ -134,20 +155,47 @@ impl Selection {
         {
             return None;
         }
-        let r = self.target;
-        let edge = ui::scale(self.scale, 7).min(r.w / 3).min(r.h / 3).max(1);
-        for (x, left) in [(r.x, true), (r.right(), false)] {
-            for (y, top) in [(r.y, true), (r.bottom(), false)] {
-                if (p.x - x).abs() <= edge && (p.y - y).abs() <= edge {
-                    return Some(RegionHandle::Corner { left, top });
+        capture::rectangle_handle(self.target, p, ui::scale(self.scale, 7)).or_else(|| {
+            (self.target.contains(p)
+                && (matches!(self.mode, Mode::Video | Mode::Scroll) || self.move_region || space))
+                .then_some(RegionHandle::Move)
+        })
+    }
+
+    fn editable_shape(&self) -> Option<(usize, Rect)> {
+        if !self.editing()
+            || self.drawing.is_some()
+            || self.region_drag.is_some()
+            || self.move_region
+        {
+            return None;
+        }
+        capture::latest_editable_mark(&self.edits)
+    }
+
+    fn edit_handle(&self, p: Point, space: bool) -> Option<EditHandle> {
+        if !space {
+            if let Some((index, rect)) = self.editable_shape() {
+                let edge = ui::scale(self.scale, 5);
+                if self.target.inset(-edge).contains(p) {
+                    if let Some(handle) =
+                        capture::rectangle_handle(self.project_rect(rect), p, edge)
+                    {
+                        return Some(EditHandle::Shape(index, rect, handle));
+                    }
                 }
             }
         }
-        let border = r.inset(-edge).contains(p) && !r.inset(edge).contains(p);
-        (border
-            || (r.contains(p)
-                && (matches!(self.mode, Mode::Video | Mode::Scroll) || self.move_region || space)))
-            .then_some(RegionHandle::Move)
+        self.region_handle(p, space).map(EditHandle::Region)
+    }
+
+    fn cancel_shape_drag(&mut self) -> bool {
+        let Some(drag) = self.shape_drag.take() else {
+            return false;
+        };
+        self.edits[drag.index].set_rectangle(drag.rect.region);
+        self.render();
+        true
     }
 
     fn commit_region(&mut self, original: Rect) {
@@ -814,6 +862,7 @@ impl App {
                     if let Some(drag) = sel.region_drag.take() {
                         sel.target = drag.region;
                     }
+                    sel.cancel_shape_drag();
                     sel.anchor = None;
                     sel.slider_drag = None;
                     sel.toolbar_drag = None;
@@ -1119,6 +1168,7 @@ impl App {
             target: Rect::default(),
             anchor: None,
             region_drag: None,
+            shape_drag: None,
             move_region: false,
             live_blur: None,
             drag_monitor: Rect::default(),
@@ -1149,18 +1199,22 @@ impl App {
             return;
         };
         let (panel, buttons) = self.overlay_layout(selection);
-        let icon = if selection.toolbar_drag.is_some()
+        let icon = if let Some(drag) = selection.shape_drag {
+            region_cursor(drag.rect.handle)
+        } else if let Some(drag) = selection.region_drag {
+            region_cursor(drag.handle)
+        } else if selection.toolbar_drag.is_some()
             || (selection.drawing.is_none() && ui::hit(&buttons, p) == Some(Action::MovePanel))
         {
             IDC_SIZEALL
-        } else if selection.drawing.is_none() && panel.contains(p) {
-            IDC_ARROW
-        } else if let Some(drag) = selection.region_drag {
-            region_cursor(drag.handle)
         } else if selection.drawing.is_none() {
-            selection
-                .region_handle(p, unsafe { GetKeyState(VK_SPACE as i32) < 0 })
-                .map_or(IDC_CROSS, region_cursor)
+            if panel.contains(p) {
+                IDC_ARROW
+            } else {
+                selection
+                    .edit_handle(p, unsafe { GetKeyState(VK_SPACE as i32) < 0 })
+                    .map_or(IDC_CROSS, |hit| region_cursor(hit.handle()))
+            }
         } else {
             IDC_CROSS
         };
@@ -1249,14 +1303,27 @@ impl App {
                 return;
             }
             let selection = self.selection.as_mut().unwrap();
-            if let Some(handle) =
-                selection.region_handle(p, unsafe { GetKeyState(VK_SPACE as i32) < 0 })
-            {
-                selection.region_drag = Some(RegionDrag {
-                    region: selection.target,
-                    pointer: p,
-                    handle,
-                });
+            let space = unsafe { GetKeyState(VK_SPACE as i32) < 0 };
+            if let Some(hit) = selection.edit_handle(p, space) {
+                match hit {
+                    EditHandle::Region(handle) => {
+                        selection.region_drag = Some(RegionDrag {
+                            region: selection.target,
+                            pointer: p,
+                            handle,
+                        });
+                    }
+                    EditHandle::Shape(index, region, handle) => {
+                        selection.shape_drag = Some(ShapeDrag {
+                            index,
+                            rect: RegionDrag {
+                                region,
+                                pointer: p,
+                                handle,
+                            },
+                        });
+                    }
+                }
                 unsafe { SetCapture(hwnd) };
                 return;
             }
@@ -1271,17 +1338,7 @@ impl App {
                     return;
                 }
                 if selection.tool == Tool::Blur {
-                    selection.blur_selection = selection.edits.iter().rposition(
-                        |mark| matches!(mark,Mark::Blur(rect,_) if rect.contains(local)),
-                    );
-                    if let Some(Mark::Blur(_, radius)) = selection
-                        .blur_selection
-                        .and_then(|idx| selection.edits.get(idx))
-                    {
-                        selection.blur = *radius;
-                        invalidate(hwnd);
-                        return;
-                    }
+                    selection.blur_selection = None;
                 }
                 selection.drawing_origin = local;
                 let color = selection.color;
@@ -1408,6 +1465,23 @@ impl App {
             let was = sel.hover;
             let old = sel.target;
             sel.hover = p;
+            if let Some(ShapeDrag { index, rect: drag }) = sel.shape_drag {
+                let (sx, sy) = sel.image_scale();
+                let area = capture::adjust_rectangle(
+                    drag.region,
+                    drag.handle,
+                    ((p.x - drag.pointer.x) as f32 / sx).round() as i32,
+                    ((p.y - drag.pointer.y) as f32 / sy).round() as i32,
+                    cover(sel.pixels.as_ref().unwrap().bounds(), drag.region),
+                    2,
+                );
+                if sel.edits[index].rectangle() != Some(area) {
+                    sel.edits[index].set_rectangle(area);
+                    sel.render();
+                    invalidate_area(hwnd, sel.target.inset(-ui::scale(sel.scale, 12)));
+                }
+                return;
+            }
             if let Some(drag) = sel.region_drag {
                 sel.target = capture::adjust_region(
                     drag.region,
@@ -1549,6 +1623,7 @@ impl App {
             return;
         };
         if sel.region_drag.is_some()
+            || sel.shape_drag.is_some()
             || sel.anchor.is_some()
             || sel.drawing.is_some()
             || sel.slider_drag.is_some()
@@ -1560,6 +1635,10 @@ impl App {
             }
         }
         let sel = self.selection.as_mut().unwrap();
+        if sel.shape_drag.take().is_some() {
+            invalidate(hwnd);
+            return;
+        }
         if let Some(drag) = sel.region_drag.take() {
             sel.commit_region(drag.region);
             invalidate(hwnd);
@@ -1577,14 +1656,25 @@ impl App {
             return;
         }
         if let Some(mark) = sel.drawing.take() {
-            if let Mark::Blur(area, _) | Mark::Mask(area) | Mark::Box(area, _, _) = &mark {
+            if let Some(area) = mark.rectangle() {
                 if area.w < 2 || area.h < 2 {
+                    if matches!(mark, Mark::Blur(..)) {
+                        let point = sel.drawing_origin;
+                        if let Some((index, Mark::Blur(_, radius))) =
+                            sel.edits.iter().enumerate().rev().find(
+                                |(_, mark)| matches!(mark, Mark::Blur(rect, _) if rect.contains(point)),
+                            )
+                        {
+                            sel.blur_selection = Some(index);
+                            sel.blur = *radius;
+                        }
+                    }
                     invalidate(hwnd);
                     return;
                 }
             }
             sel.edits.push(mark);
-            if sel.tool == Tool::Blur {
+            if matches!(sel.edits.last(), Some(Mark::Blur(..))) {
                 sel.blur_selection = Some(sel.edits.len() - 1);
             }
             if let Some(blur) = sel.live_blur.take() {
@@ -1872,6 +1962,11 @@ impl App {
         if hwnd == self.overlay {
             if key == VK_ESCAPE {
                 if let Some(sel) = self.selection.as_mut() {
+                    if sel.cancel_shape_drag() {
+                        unsafe { ReleaseCapture() };
+                        invalidate(hwnd);
+                        return true;
+                    }
                     if let Some(drag) = sel.region_drag.take() {
                         sel.target = drag.region;
                         unsafe { ReleaseCapture() };
@@ -1883,6 +1978,7 @@ impl App {
             if let Some(sel) = self.selection.as_mut().filter(|sel| {
                 (sel.area_ready() || (sel.editing() && sel.move_region))
                     && sel.region_drag.is_none()
+                    && sel.shape_drag.is_none()
                     && sel.drawing.is_none()
             }) {
                 let step = if unsafe { GetKeyState(VK_SHIFT as i32) < 0 } {
@@ -1950,9 +2046,13 @@ impl App {
 
     fn undo(&mut self) {
         if let Some(sel) = self.selection.as_mut() {
-            sel.edits.pop();
-            sel.blur_selection = None;
-            sel.render();
+            if sel.cancel_shape_drag() {
+                unsafe { ReleaseCapture() };
+            } else {
+                sel.edits.pop();
+                sel.blur_selection = None;
+                sel.render();
+            }
             invalidate(self.overlay);
         }
     }

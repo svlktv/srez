@@ -614,7 +614,12 @@ impl App {
             if let Some(mark) = sel.drawing.as_ref() {
                 draw_mark_preview(dc, mark, sel);
             }
-            if let Some(Mark::Blur(r, _)) = sel.blur_selection.and_then(|i| sel.edits.get(i)) {
+            let shape = sel.editable_shape();
+            if let Some(Mark::Blur(r, _)) = sel
+                .blur_selection
+                .filter(|&i| shape.is_none_or(|(index, _)| i != index))
+                .and_then(|i| sel.edits.get(i))
+            {
                 outline(dc, sel.project_rect(*r).inset(-1), ACCENT, 1);
             }
             if sel.pin_target.is_none()
@@ -633,6 +638,29 @@ impl App {
                             srez_ui::ACCENT,
                         );
                     }
+                }
+            }
+            if let Some((_, rect)) = shape {
+                let rect = sel.project_rect(rect);
+                let dark = (28, 29, 33);
+                let light = srez_ui::WHITE;
+                let size = s(7).max(5);
+                unsafe {
+                    let saved = SaveDC(dc);
+                    let visible = target.inset(-size);
+                    IntersectClipRect(dc, visible.x, visible.y, visible.right(), visible.bottom());
+                    outline(dc, rect.inset(-2), dark, 1);
+                    outline(dc, rect.inset(-1), light, 1);
+                    for (p, _) in capture::corners(rect) {
+                        round(
+                            dc,
+                            Rect::new(p.x - size / 2, p.y - size / 2, size, size),
+                            s(2),
+                            light,
+                            dark,
+                        );
+                    }
+                    RestoreDC(dc, saved);
                 }
             }
             if !sel.editing() && sel.mode != Mode::Video {
