@@ -3053,9 +3053,9 @@ impl App {
             invalidate(self.settings);
             return;
         }
-        self.settings_status = "Скачиваем обновление. Срез сам откроется после установки.".into();
-        self.update = updates::State::Downloading(release.clone());
-        updates::download(release, self.update_tx.clone());
+        self.settings_status = "Проверяем актуальную версию и скачиваем обновление.".into();
+        self.update = updates::State::Downloading(release);
+        updates::download(self.update_tx.clone());
         self.arm();
         invalidate(self.settings);
     }
@@ -3092,25 +3092,33 @@ impl App {
                         }
                     };
                 }
-                updates::Event::Ready(result, release) => {
+                updates::Event::Ready(result) => {
                     let result = result.and_then(|payload| {
+                        let Some(payload) = payload else {
+                            return Ok(false);
+                        };
                         if self.record.is_some()
+                            || self.scroll.is_some()
                             || self.selection.is_some()
                             || self.preview.as_ref().is_some_and(|v| v.busy)
                         {
                             return Err("Сначала заверши захват или экспорт.".into());
                         }
-                        payload.start()
+                        payload.start().map(|()| true)
                     });
                     match result {
-                        Ok(()) => {
+                        Ok(true) => {
                             self.shutdown();
                             return true;
+                        }
+                        Ok(false) => {
+                            self.settings_status = "Установлена последняя версия.".into();
+                            self.update = updates::State::Idle;
                         }
                         Err(message) => {
                             self.settings_status = message;
                             self.notice(&self.settings_status);
-                            self.update = updates::State::Failed(Some(release));
+                            self.update = updates::State::Failed(self.update.release().cloned());
                         }
                     }
                 }

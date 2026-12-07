@@ -52,7 +52,7 @@ impl State {
             Self::Checking => "Проверяем…".into(),
             Self::Available(r) => format!("Обновить до {}", r.version),
             Self::Downloading(_) => "Загрузка…".into(),
-            Self::Failed(Some(r)) => format!("Повторить обновление {}", r.version),
+            Self::Failed(Some(_)) => "Повторить обновление".into(),
             Self::Failed(None) => "Повторить проверку".into(),
         }
     }
@@ -60,7 +60,7 @@ impl State {
 
 pub enum Event {
     Checked(Result<Option<Release>, String>),
-    Ready(Result<Prepared, String>, Release),
+    Ready(Result<Option<Prepared>, String>),
 }
 pub struct Prepared {
     directory: PathBuf,
@@ -93,10 +93,10 @@ pub fn check(tx: Sender<Event>) {
     });
 }
 
-pub fn download(release: Release, tx: Sender<Event>) {
+pub fn download(tx: Sender<Event>) {
     std::thread::spawn(move || {
-        let result = prepare(&release);
-        let _ = tx.send(Event::Ready(result, release));
+        let result = latest().and_then(|current| current.as_ref().map(prepare).transpose());
+        let _ = tx.send(Event::Ready(result));
     });
 }
 
@@ -135,7 +135,11 @@ fn version(raw: &str) -> Option<[u32; 3]> {
 }
 
 fn latest() -> Result<Option<Release>, String> {
-    let route = format!("/repos/{OWNER}/{REPOSITORY}/releases/latest");
+    let check = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let route = format!("/repos/{OWNER}/{REPOSITORY}/releases/latest?srez_check={check}");
     let (status, bytes) = fetch("api.github.com", &route, 1024 * 1024)?;
     if status == 404 {
         return Ok(None);
@@ -270,7 +274,9 @@ fn apply_inner(digest: &str, pid: &OsStr) -> Result<(), String> {
         .to_str()
         .filter(|path| !path.contains(['"', '\r', '\n']))
         .ok_or("Установленная папка имеет неподдерживаемый путь.")?;
-    let properties = wide(format!("INSTALLFOLDER=\"{location}\" REBOOT=ReallySuppress"));
+    let properties = wide(format!(
+        "INSTALLFOLDER=\"{location}\" REBOOT=ReallySuppress"
+    ));
     let status = unsafe {
         let mode = MsiSetInternalUI(2, null_mut());
         let result = MsiInstallProductW(wide(&package).as_ptr(), properties.as_ptr());
@@ -333,7 +339,7 @@ fn fetch(host: &str, route: &str, limit: usize) -> Result<(u32, Vec<u8>), String
             null(),
             null(),
             null(),
-            WINHTTP_FLAG_SECURE,
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
         ))?;
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         win(WinHttpSetOption(

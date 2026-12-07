@@ -39,15 +39,21 @@ trap {
 }
 
 $windowsInstaller = New-Object -ComObject WindowsInstaller.Installer
-function Get-ProductCode($Package) {
+function Get-MsiProductProperty($Package, [ValidateSet('ProductCode', 'ProductVersion')]$Property) {
     $database = $windowsInstaller.OpenDatabase($Package, 0)
-    $view = $database.OpenView('SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''')
+    $query = 'SELECT `Value` FROM `Property` WHERE `Property` = ''{0}''' -f $Property
+    $view = $database.OpenView($query)
     [void]$view.Execute()
     $record = $view.Fetch()
-    $product = $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+    $value = $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
     [void]$view.Close()
-    if ($product -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { throw 'MSI ProductCode is invalid.' }
-    return $product
+    return $value
+}
+
+function Get-ProductCode($Package) {
+    $code = Get-MsiProductProperty $Package 'ProductCode'
+    if ($code -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { throw 'MSI ProductCode is invalid.' }
+    return $code
 }
 
 function Get-ProductState([string]$Product) {
@@ -84,6 +90,7 @@ $installKey = 'HKCU:\Software\Srez\Install'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $current = Join-Path $directory 'current.msi'
 $previous = Join-Path $directory 'previous.msi'
+$older = Join-Path $directory 'older.msi'
 $currentProduct = Get-ProductCode $current
 $previousProduct = if (Test-Path $previous) { Get-ProductCode $previous }
 New-Item -ItemType Directory -Force $desktop, $programs, $env:TEMP, (Split-Path $settings) | Out-Null
@@ -127,8 +134,48 @@ foreach ($enabled in $true, $false) {
     Invoke-Installer x $currentProduct "uninstall-$enabled"
 }
 
+$result = @("Fresh install tested for $currentProduct.")
 if ($previousProduct -and $previousProduct -ne $currentProduct) {
-    Set-Content (Join-Path $directory 'result.txt') "Fresh installs and upgrades tested for $previousProduct -> $currentProduct."
-} else {
-    Set-Content (Join-Path $directory 'result.txt') "Fresh installs tested for $currentProduct."
+    $result += "Previous-version upgrade tested for $previousProduct -> $currentProduct."
 }
+
+if (Test-Path $older) {
+    $oldCode = Get-ProductCode $older
+    $oldVersion = Get-MsiProductProperty $older 'ProductVersion'
+    $currentVersion = Get-MsiProductProperty $current 'ProductVersion'
+    $folder = Join-Path $localData 'Srez version skip'
+    $app = Join-Path $folder 'Srez.exe'
+    Invoke-Installer i $older 'older' "INSTALLFOLDER=`"$folder`" ADDLOCAL=Core,DesktopShortcut SREZAUTORUN=1"
+    if ((Get-ProductState $oldCode) -ne 5) { throw 'Old fixture was not installed.' }
+    $oldHash = Get-Sha256 $app
+
+    $stage = Join-Path $directory 'staged update'
+    New-Item -ItemType Directory $stage | Out-Null
+    $stagedPackage = Join-Path $stage 'SrezUpdate.msi'
+    $helper = Join-Path $stage 'SrezUpdate.exe'
+    Copy-Item $current $stagedPackage
+    Copy-Item $app $helper
+    $digest = (Get-FileHash $stagedPackage -Algorithm SHA256).Hash
+    $finished = Start-Process $env:ComSpec -ArgumentList '/d /c exit 0' -Wait -PassThru
+    $update = Start-Process $helper -ArgumentList "--apply-update $digest $($finished.Id)" -PassThru
+    if (!$update.WaitForExit(90000)) {
+        $update.Kill()
+        throw 'The old update helper did not exit.'
+    }
+    if ($update.ExitCode -ne 0) { throw "The old update helper failed with code $($update.ExitCode)." }
+    Get-Process -Name 'Srez' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $app } | Stop-Process -Force
+
+    if ((Get-ProductState $oldCode) -eq 5) { throw 'The skipped version remains installed.' }
+    if ((Get-ProductState $currentProduct) -ne 5) { throw 'Target package was not installed directly.' }
+    $exe = (Get-Item $app).VersionInfo
+    $installedVersion = "$($exe.FileMajorPart).$($exe.FileMinorPart).$($exe.FileBuildPart)"
+    if ($installedVersion -ne $currentVersion -or (Get-Sha256 $app) -eq $oldHash) { throw 'Unexpected executable version after the direct upgrade.' }
+    if ((Get-ItemPropertyValue $installKey 'Path').TrimEnd('\') -ne $folder) { throw 'Install path changed on direct upgrade.' }
+    if ((Get-Sha256 $settings) -ne $settingsHash) { throw 'Settings changed on direct upgrade.' }
+    if (!(Get-ItemPropertyValue $runKey 'Srez' -ErrorAction SilentlyContinue)) { throw 'Startup preference changed on direct upgrade.' }
+    if (!(Test-Path (Join-Path $desktop '*(Srez).lnk'))) { throw 'Desktop shortcut preference changed on direct upgrade.' }
+    Invoke-Installer x $currentProduct 'uninstall-skip'
+    $result += "Direct upgrade through the old update helper passed: $oldVersion -> $currentVersion."
+}
+Set-Content (Join-Path $directory 'result.txt') $result

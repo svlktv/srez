@@ -59,11 +59,20 @@ jobs:
           New-ItemProperty -Path $installerPolicy -Name DisableMSI -PropertyType DWord -Value 0 -Force | Out-Null
           $version = (Get-Content release-version -Raw).Trim()
           Copy-Item "dist/Srez-$version-x64.msi" 'scripts/current.msi'
-          $baseline = gh release list --limit 10 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName'
+          $published = gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName,isLatest
           if ($LASTEXITCODE) { throw 'Could not list releases.' }
+          $releases = $published | ConvertFrom-Json
+          $baseline = ($releases | Where-Object isLatest | Select-Object -First 1).tagName
           if ($baseline) {
             gh release download $baseline --pattern 'Srez-*-x64.msi' --output 'scripts/previous.msi'
             if ($LASTEXITCODE) { throw 'Could not download the installed-version test fixture.' }
+          }
+          $oldest = ($releases | Where-Object {
+            $_.tagName -match '^v\d+\.\d+\.\d+$' -and [version]$_.tagName.Substring(1) -lt [version]$version
+          } | Sort-Object { [version]$_.tagName.Substring(1) } | Select-Object -First 1).tagName
+          if ($oldest -and $oldest -ne $baseline) {
+            gh release download $oldest --pattern 'Srez-*-x64.msi' --output 'scripts/older.msi'
+            if ($LASTEXITCODE) { throw 'Could not download the skipped-version test fixture.' }
           }
           ./scripts/test-install.ps1
   publish:
