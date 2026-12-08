@@ -75,6 +75,12 @@ jobs:
             if ($LASTEXITCODE) { throw 'Could not download the skipped-version test fixture.' }
           }
           ./scripts/test-install.ps1
+      - name: Проверить захват и запись на рабочем столе Windows
+        shell: pwsh
+        run: |
+          $package = (Resolve-Path scripts/current.msi).Path
+          powershell.exe -STA -NoProfile -File scripts/test-desktop.ps1 -Package $package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
   publish:
     needs: test-install
     runs-on: ubuntu-24.04

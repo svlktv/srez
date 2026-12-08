@@ -1,7 +1,7 @@
 use crate::audio::{Audio, clock};
 use crate::capture::{Frame, Rect};
 use crate::export::{self, Clip, Format, Profile};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -25,7 +25,7 @@ pub struct Recording {
 }
 pub enum Event {
     Started,
-    Recorded(Result<Recording, String>),
+    Recorded(Result<Option<Recording>, String>),
     Poster(u64, Option<Frame>),
     Exported(Result<PathBuf, String>, bool),
 }
@@ -104,7 +104,7 @@ pub fn start(job: Job, tx: Sender<Event>) -> Arc<AtomicBool> {
     stop
 }
 
-fn record(job: Job, stop: &AtomicBool, tx: &Sender<Event>) -> Result<Recording, String> {
+fn record(job: Job, stop: &AtomicBool, tx: &Sender<Event>) -> Result<Option<Recording>, String> {
     let ffmpeg = ffmpeg().ok_or("Рядом со «Срез.exe» должен лежать ffmpeg.exe из комплекта.")?;
     std::fs::create_dir_all(&job.folder)
         .map_err(|e| format!("Не удалось открыть папку записей. {e}"))?;
@@ -130,12 +130,14 @@ fn record(job: Job, stop: &AtomicBool, tx: &Sender<Event>) -> Result<Recording, 
     let mut chosen = None;
     for method in methods {
         if stop.load(Ordering::Relaxed) {
-            return Err(failed("Запись отменена.".into()));
+            failed(String::new());
+            return Ok(None);
         }
         let epoch = clock();
-        let process = capture_process(&ffmpeg, &job, method, &scratch, &log);
-        let mut process = match process {
-            Ok(process) => process,
+        let _ = std::fs::remove_file(&scratch);
+        let attempt = capture_process(&ffmpeg, &job, method, &scratch, &log);
+        let (mut process, frames) = match attempt {
+            Ok(attempt) => attempt,
             Err(error) => {
                 last_error = error;
                 continue;
@@ -147,13 +149,23 @@ fn record(job: Job, stop: &AtomicBool, tx: &Sender<Event>) -> Result<Recording, 
                 last_error = std::fs::read_to_string(&log).unwrap_or_else(|_| status.to_string());
                 break;
             }
-            if initial.elapsed() >= Duration::from_millis(450) {
+            if frames.load(Ordering::Relaxed) > 0 {
                 chosen = Some((process, epoch));
                 break;
             }
             if stop.load(Ordering::Relaxed) {
                 stop_process(&mut process);
-                return Err(failed("Запись отменена.".into()));
+                failed(String::new());
+                return Ok(None);
+            }
+            if initial.elapsed() >= Duration::from_secs(3) {
+                let _ = process.kill();
+                let _ = process.wait();
+                last_error = std::fs::read_to_string(&log)
+                    .ok()
+                    .filter(|details| !details.trim().is_empty())
+                    .unwrap_or_else(|| "Захват не передал ни одного кадра.".into());
+                break;
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -183,7 +195,6 @@ fn record(job: Job, stop: &AtomicBool, tx: &Sender<Event>) -> Result<Recording, 
         ));
     }
     let _ = tx.send(Event::Started);
-    let watch = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) || !matches!(process.try_wait(), Ok(None)) {
             break;
@@ -206,40 +217,45 @@ fn record(job: Job, stop: &AtomicBool, tx: &Sender<Event>) -> Result<Recording, 
             }
         }
     }
+    let backend_error = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     let Some(duration) = duration(&ffmpeg, &scratch) else {
         for track in tracks {
             let _ = std::fs::remove_file(track);
         }
-        return Err(failed(
-            "Файл записи не сформировался. Попробуй более длинный захват.".into(),
-        ));
+        let details = brief(&backend_error);
+        let message = if details.is_empty() {
+            "Захват прервался до сохранения кадра.".into()
+        } else {
+            format!("Захват прервался. {details}")
+        };
+        return Err(failed(message));
     };
-    if tracks.is_empty() {
+    let finalized = mux(&ffmpeg, &scratch, &tracks, &destination, duration);
+    for track in &tracks {
+        let _ = std::fs::remove_file(track);
+    }
+    if let Err(error) = finalized {
+        if tracks.is_empty() {
+            notes.push(format!("Сохранена исходная запись. {error}"));
+        } else {
+            notes.push(format!("Звук не добавлен. {error}"));
+        }
         move_file(&scratch, &destination)?;
     } else {
-        let result = mux(&ffmpeg, &scratch, &tracks, &destination, duration);
-        for track in tracks {
-            let _ = std::fs::remove_file(track);
-        }
-        if let Err(error) = result {
-            notes.push(format!("Звук не добавлен. {error}"));
-            move_file(&scratch, &destination)?;
-        } else {
-            let _ = std::fs::remove_file(&scratch);
-        }
+        let _ = std::fs::remove_file(&scratch);
     }
-    if !stop.load(Ordering::Relaxed) && watch.elapsed() > Duration::from_millis(100) {
+    if !stop.load(Ordering::Relaxed) {
         notes.push("Захват прервался. Сохранена доступная часть.".into());
     }
-    Ok(Recording {
+    Ok(Some(Recording {
         path: destination,
         w: job.region.w as u32,
         h: job.region.h as u32,
         fps: job.fps,
         elapsed: duration,
         note: (!notes.is_empty()).then(|| notes.join(" ")),
-    })
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -255,9 +271,19 @@ fn capture_process(
     method: CaptureMethod,
     file: &Path,
     log: &Path,
-) -> Result<Child, String> {
+) -> Result<(Child, Arc<AtomicU64>), String> {
     let mut command = command(ffmpeg);
-    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-nostats",
+        "-stats_period",
+        "0.1",
+        "-progress",
+        "pipe:1",
+    ]);
     let area = job.region;
     let bitrate = ((area.w as i64 * area.h as i64 * 18_000 / (1920 * 1080)).clamp(1_200, 40_000))
         .to_string()
@@ -321,7 +347,7 @@ fn capture_process(
         }
     }
     let log = std::fs::File::create(log).map_err(|error| error.to_string())?;
-    command
+    let mut process = command
         .args([
             "-b:v",
             &bitrate,
@@ -329,14 +355,31 @@ fn capture_process(
             "-fps_mode",
             "cfr",
             "-movflags",
-            "+faststart",
+            "+empty_moov+default_base_moof",
+            "-frag_duration",
+            "500000",
         ])
         .arg(file)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(log)
         .spawn()
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let frames = Arc::new(AtomicU64::new(0));
+    if let Some(output) = process.stdout.take() {
+        let count = frames.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Some(frame) = line
+                    .strip_prefix("frame=")
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                {
+                    count.store(frame, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    Ok((process, frames))
 }
 
 fn stop_process(process: &mut Child) {
@@ -385,9 +428,10 @@ fn mux(
     for track in tracks {
         command.arg("-i").arg(track);
     }
-    command.args([
-        "-map", "0:v:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
-    ]);
+    command.args(["-map", "0:v:0", "-c:v", "copy"]);
+    if !tracks.is_empty() {
+        command.args(["-c:a", "aac", "-b:a", "160k"]);
+    }
     if tracks.len() == 2 {
         command.args([
             "-filter_complex",
@@ -395,7 +439,7 @@ fn mux(
             "-map",
             "[a]",
         ]);
-    } else {
+    } else if tracks.len() == 1 {
         command.args(["-map", "1:a:0"]);
     }
     let result = command

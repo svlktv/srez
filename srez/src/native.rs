@@ -78,6 +78,34 @@ pub fn monitor_scale(handle: HMONITOR) -> f32 {
     }
     x.max(96) as f32 / 96.0
 }
+
+pub fn work_areas() -> Vec<(HMONITOR, Rect)> {
+    unsafe extern "system" fn collect(
+        handle: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> windows_sys::core::BOOL {
+        let areas = &mut *(data as *mut Vec<(HMONITOR, Rect)>);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(handle, &mut info) != 0 {
+            areas.push((handle, rect(info.rcWork)));
+        }
+        1
+    }
+
+    let mut areas = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect),
+            (&raw mut areas) as LPARAM,
+        );
+    }
+    areas
+}
 pub fn center(area: Rect, w: i32, h: i32) -> Rect {
     Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
 }

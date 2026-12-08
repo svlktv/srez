@@ -476,18 +476,23 @@ impl App {
                 })
                 .collect();
         }
-        let text = if self.record.as_ref().is_some_and(|r| r.stopping) {
-            "Сохраняем"
+        let Some(record) = self.record.as_ref().filter(|record| !record.stopping) else {
+            return Vec::new();
+        };
+        let text = if record.started.is_none() {
+            "Отмена"
         } else {
             "Стоп"
         };
-        vec![Button::new(
+        let mut stop = Button::new(
             Rect::new(s(137), s(8), s(92), s(35)),
             Action::Stop,
             text,
             Some(Icon::Stop),
             Style::Danger,
-        )]
+        );
+        stop.light = true;
+        vec![stop]
     }
     pub(super) fn preview_layout(&self) -> (Vec<Button>, Rect) {
         let s = |x| ui::scale(self.preview_scale, x);
@@ -614,6 +619,15 @@ impl App {
                 self.paint_settings(dc, client(hwnd));
             } else if hwnd == self.recorder {
                 self.paint_recorder(dc, client(hwnd));
+            } else if self.recording_shades.contains(&hwnd) {
+                if let Some(record) = &self.record {
+                    fill(dc, dirty, (4, 5, 8));
+                    let area = window_area(hwnd);
+                    let edge = record.region.inset(-3).intersect(area);
+                    if edge.w > 0 && edge.h > 0 {
+                        fill(dc, edge.offset(-area.x, -area.y), (255, 115, 82));
+                    }
+                }
             } else if hwnd == self.preview_win {
                 self.paint_preview(dc, client(hwnd));
             } else if self.input.as_ref().is_some_and(|i| i.hwnd == hwnd) {
@@ -1002,12 +1016,11 @@ impl App {
         let Some(rec) = self.record.as_ref() else {
             return;
         };
-        fill(dc, area, BACK);
-        round(dc, area, s(12), PANEL, LINE);
+        round(dc, area.inset(1), s(13), srez_ui::PAPER, srez_ui::RULE);
         let dot = Rect::new(s(14), s(21), s(9), s(9));
-        round(dc, dot, s(4), (255, 114, 124), (255, 114, 124));
+        round(dc, dot, s(5), (198, 50, 37), (198, 50, 37));
         let token = if rec.stopping {
-            "Завершение…".to_owned()
+            "Сохранение…".to_owned()
         } else {
             rec.started.map_or_else(
                 || "Запуск…".into(),
@@ -1020,7 +1033,7 @@ impl App {
             &token,
             s(14),
             true,
-            TEXT,
+            srez_ui::INK,
             false,
         );
         for button in self.record_layout() {

@@ -551,6 +551,43 @@ pub fn placed_toolbar(
     )
 }
 
+pub fn recording_shades(desk: Rect, region: Rect) -> [Rect; 4] {
+    let region = desk.intersect(region);
+    [
+        Rect::new(desk.x, desk.y, desk.w, region.y - desk.y),
+        Rect::new(
+            desk.x,
+            region.bottom(),
+            desk.w,
+            desk.bottom() - region.bottom(),
+        ),
+        Rect::new(desk.x, region.y, region.x - desk.x, region.h),
+        Rect::new(
+            region.right(),
+            region.y,
+            desk.right() - region.right(),
+            region.h,
+        ),
+    ]
+}
+
+pub fn recording_bar(region: Rect, work: Rect, size: (i32, i32), gap: i32) -> Option<Rect> {
+    let (w, h) = size;
+    let x = (region.x + (region.w - w) / 2).clamp(work.x, (work.right() - w).max(work.x));
+    let y = (region.y + (region.h - h) / 2).clamp(work.y, (work.bottom() - h).max(work.y));
+    [
+        Rect::new(x, region.y - gap - h, w, h),
+        Rect::new(x, region.bottom() + gap, w, h),
+        Rect::new(region.right() + gap, y, w, h),
+        Rect::new(region.x - gap - w, y, w, h),
+    ]
+    .into_iter()
+    .find(|&bar| {
+        let overlap = region.intersect(bar);
+        work.intersect(bar) == bar && (overlap.w == 0 || overlap.h == 0)
+    })
+}
+
 pub fn stroke_bounds(points: &[Point], width: u32) -> Rect {
     let Some(first) = points.first() else {
         return Rect::default();
@@ -725,6 +762,35 @@ fn blur_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_shades_leave_an_exact_hole_on_a_negative_origin_desktop() {
+        let desk = Rect::new(-1440, -180, 4000, 1440);
+        let region = Rect::new(-900, 0, 600, 450);
+        let shades = recording_shades(desk, region);
+        let area = |r: Rect| r.w * r.h;
+        assert_eq!(
+            shades.into_iter().map(area).sum::<i32>(),
+            area(desk) - area(region)
+        );
+        for (i, shade) in shades.into_iter().enumerate() {
+            assert_eq!(area(shade.intersect(region)), 0);
+            assert_eq!(shade.intersect(desk), shade);
+            for other in &shades[..i] {
+                assert_eq!(area(shade.intersect(*other)), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn recorder_controls_never_place_a_stop_button_in_the_recorded_region() {
+        let work = Rect::new(0, 0, 1024, 720);
+        let tall_crop = Rect::new(0, 0, 700, 720);
+        let bar = recording_bar(tall_crop, work, (238, 51), 8).unwrap();
+        assert!(bar.x >= tall_crop.right());
+        assert_eq!(work.intersect(bar), bar);
+        assert_eq!(recording_bar(work, work, (238, 51), 8), None);
+    }
     #[test]
     fn move_and_resize_stay_within_capture_bounds() {
         let bounds = Rect::new(-200, 30, 400, 270);

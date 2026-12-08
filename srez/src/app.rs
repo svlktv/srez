@@ -396,6 +396,8 @@ struct Rec {
     stop: Arc<AtomicBool>,
     started: Option<Instant>,
     stopping: bool,
+    stop_pressed: bool,
+    region: Rect,
 }
 struct ScrollCapture {
     region: Rect,
@@ -416,6 +418,7 @@ struct App {
     overlay: HWND,
     settings: HWND,
     recorder: HWND,
+    recording_shades: [HWND; 4],
     preview_win: HWND,
     icon: HICON,
     update_icon: HICON,
@@ -504,6 +507,17 @@ pub fn run() {
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 hidden,
             ),
+            recording_shades: std::array::from_fn(|_| {
+                make(
+                    "Срез · Граница записи",
+                    WS_EX_TOOLWINDOW
+                        | WS_EX_TOPMOST
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT,
+                    hidden,
+                )
+            }),
             preview_win: make("Срез · Видео", 0, hidden),
             icon: make_icon(1),
             update_icon: make_icon(2),
@@ -819,6 +833,7 @@ impl App {
                 Some(1)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN if self.key(hwnd, w as u16) => Some(0),
+            WM_NCHITTEST if self.recording_shades.contains(&hwnd) => Some(HTTRANSPARENT as LRESULT),
             WM_NCHITTEST
                 if hwnd == self.settings
                     || hwnd == self.preview_win
@@ -903,6 +918,12 @@ impl App {
                 }
                 Some(0)
             }
+            WM_CAPTURECHANGED if hwnd == self.recorder => {
+                if let Some(record) = &mut self.record {
+                    record.stop_pressed = false;
+                }
+                Some(0)
+            }
             WM_CAPTURECHANGED if self.pins.contains_key(&(hwnd as isize)) => {
                 if let Some(pin) = self.pins.get_mut(&(hwnd as isize)) {
                     pin.drag = None;
@@ -918,6 +939,10 @@ impl App {
             }
             WM_DISPLAYCHANGE if hwnd == self.overlay && self.selection.is_some() => {
                 self.close_capture();
+                Some(0)
+            }
+            WM_DISPLAYCHANGE if hwnd == self.recorder && self.record.is_some() => {
+                self.stop_recording();
                 Some(0)
             }
             WM_QUERYENDSESSION => {
@@ -1041,23 +1066,32 @@ impl App {
             tray.uID = 1;
             tray.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON | NIF_SHOWTIP;
             tray.uCallbackMessage = TRAY;
-            tray.hIcon = if self.update.release().is_some() {
+            tray.hIcon = if self.record.is_some() || self.update.release().is_some() {
                 self.update_icon
             } else {
                 self.icon
             };
             tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            set_u16(
-                &mut tray.szTip,
-                &format!(
-                    "Срез · {}{}",
-                    self.capture_hotkey
-                        .map_or_else(|| "Захват из меню".into(), Hotkey::label),
+            let shortcut = self
+                .capture_hotkey
+                .map_or_else(|| "Захват из меню".into(), Hotkey::label);
+            let status = if let Some(record) = &self.record {
+                if record.stopping {
+                    "Сохранение записи".into()
+                } else if self.capture_hotkey.is_none() {
+                    "Запись · Остановить в меню".into()
+                } else {
+                    format!("Запись · {shortcut} — стоп")
+                }
+            } else {
+                format!(
+                    "{shortcut}{}",
                     self.update
                         .release()
                         .map_or_else(String::new, |r| format!(" · обновление {}", r.version))
-                ),
-            );
+                )
+            };
+            set_u16(&mut tray.szTip, &format!("Срез · {status}"));
             Shell_NotifyIconW(command, &tray);
         }
     }
@@ -1096,7 +1130,14 @@ impl App {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
                 let actions = [
-                    ("Выделить область", 1),
+                    (
+                        if self.record.is_some() {
+                            "Остановить запись"
+                        } else {
+                            "Выделить область"
+                        },
+                        1,
+                    ),
                     ("Снять ту же область", 7),
                     ("Настройки", 2),
                     ("Последняя запись", 3),
@@ -1105,6 +1146,7 @@ impl App {
                 ];
                 for (title, id) in actions {
                     let available = match id {
+                        1 => self.record.as_ref().is_none_or(|record| !record.stopping),
                         3 => self.preview.is_some(),
                         4 => self.last.is_some(),
                         7 => self.last_region.is_some(),
@@ -1470,7 +1512,14 @@ impl App {
             }
         } else if hwnd == self.recorder {
             if let Some(action) = ui::hit(&self.record_layout(), p) {
-                self.act(action, p);
+                if action == Action::Stop {
+                    if let Some(record) = &mut self.record {
+                        record.stop_pressed = true;
+                        unsafe { SetCapture(hwnd) };
+                    }
+                } else {
+                    self.act(action, p);
+                }
             }
         } else if hwnd == self.preview_win {
             let (buttons, bar) = self.preview_layout();
@@ -1676,6 +1725,19 @@ impl App {
     }
 
     fn release(&mut self, hwnd: HWND, p: Point) {
+        if hwnd == self.recorder {
+            if self
+                .record
+                .as_mut()
+                .is_some_and(|record| std::mem::take(&mut record.stop_pressed))
+            {
+                unsafe { ReleaseCapture() };
+                if ui::hit(&self.record_layout(), p) == Some(Action::Stop) {
+                    self.stop_recording();
+                }
+            }
+            return;
+        }
         if let Some(input) = self.input.as_mut().filter(|input| {
             input.hwnd == hwnd
                 && input
@@ -2860,6 +2922,10 @@ impl App {
         let (handle, screen, work) = monitor(Point::new(area.x + area.w / 2, area.y + area.h / 2));
         let region = area.intersect(screen);
         let region = Rect::new(region.x, region.y, region.w & !1, region.h & !1);
+        if region.w < 16 || region.h < 16 {
+            self.notice("Выдели область записи внутри одного монитора.");
+            return;
+        }
         let job = video::Job {
             region,
             monitor: screen,
@@ -2871,40 +2937,73 @@ impl App {
             folder: self.config.folder.clone(),
             temp: self.cache.clone(),
         };
-        self.bar_scale = monitor_scale(handle);
-        let (w, h) = (
-            ui::scale(self.bar_scale, 238),
-            ui::scale(self.bar_scale, 51),
-        );
-        let margin = ui::scale(self.bar_scale, 10);
-        let x = (area.x + (area.w - w) / 2).clamp(work.x, (work.right() - w).max(work.x));
-        let y = if area.y - h - margin >= work.y {
-            area.y - h - margin
-        } else if area.bottom() + h + margin <= work.bottom() {
-            area.bottom() + margin
-        } else {
-            work.y
-        };
+        let bar = self.record_bar_position(handle, work, region);
         self.close_capture();
-        unsafe {
-            DwmFlushForCapture();
-            SetWindowDisplayAffinity(self.recorder, WDA_EXCLUDEFROMCAPTURE);
-        }
+        unsafe { DwmFlushForCapture() };
         let stop = video::start(job, self.tx.clone());
         self.record = Some(Rec {
             stop,
             started: None,
             stopping: false,
+            stop_pressed: false,
+            region,
         });
-        place(self.recorder, Rect::new(x, y, w, h), true);
+        for (hwnd, shade) in self
+            .recording_shades
+            .into_iter()
+            .zip(capture::recording_shades(desktop(), region))
+        {
+            if shade.w > 0
+                && shade.h > 0
+                && unsafe { SetLayeredWindowAttributes(hwnd, 0, 115, LWA_ALPHA) } != 0
+            {
+                place(hwnd, shade, true);
+            }
+        }
+        if let Some(bar) = bar {
+            place(self.recorder, bar, true);
+        }
+        self.tray(NIM_MODIFY);
         self.arm();
     }
 
+    fn record_bar_position(&mut self, monitor: HMONITOR, work: Rect, region: Rect) -> Option<Rect> {
+        self.bar_scale = fitting_scale(monitor_scale(monitor), work, 238, 51);
+        let s = |x| ui::scale(self.bar_scale, x);
+        if let Some(bar) = capture::recording_bar(region, work, (s(238), s(51)), s(8)) {
+            return Some(bar);
+        }
+        for (other, work) in work_areas()
+            .into_iter()
+            .filter(|(other, _)| *other != monitor)
+        {
+            let scale = fitting_scale(monitor_scale(other), work, 238, 51);
+            let area = center(work, ui::scale(scale, 238), ui::scale(scale, 51));
+            let overlap = area.intersect(region);
+            if overlap.w == 0 || overlap.h == 0 {
+                self.bar_scale = scale;
+                return Some(area);
+            }
+        }
+        None
+    }
+
     fn stop_recording(&mut self) {
-        if let Some(rec) = self.record.as_mut() {
+        if let Some(rec) = self.record.as_mut().filter(|rec| !rec.stopping) {
             rec.stop.store(true, Ordering::Relaxed);
             rec.stopping = true;
+            if std::mem::take(&mut rec.stop_pressed) {
+                unsafe { ReleaseCapture() };
+            }
+            self.hide_recording_shades();
+            self.tray(NIM_MODIFY);
             invalidate(self.recorder);
+        }
+    }
+
+    fn hide_recording_shades(&self) {
+        for hwnd in self.recording_shades {
+            hide(hwnd);
         }
     }
 
@@ -3033,14 +3132,19 @@ impl App {
                     }
                 }
                 Event::Recorded(result) => {
-                    self.record = None;
+                    if self.record.take().is_some_and(|record| record.stop_pressed) {
+                        unsafe { ReleaseCapture() };
+                    }
+                    self.hide_recording_shades();
                     hide(self.recorder);
+                    self.tray(NIM_MODIFY);
                     if self.exiting {
                         self.shutdown();
                         return;
                     }
                     match result {
-                        Ok(record) => self.open_recording(record),
+                        Ok(Some(record)) => self.open_recording(record),
+                        Ok(None) => {}
                         Err(err) => self.notice(&err),
                     };
                 }
