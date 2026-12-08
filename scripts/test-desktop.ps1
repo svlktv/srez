@@ -13,6 +13,8 @@ public sealed class SrezFixture : Form
 {
     volatile int clicks;
     int offset;
+    int motion;
+    System.Windows.Forms.Timer animation;
     public int Clicks { get { return clicks; } }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -41,6 +43,22 @@ public sealed class SrezFixture : Form
             e.Graphics.DrawString("Total " + (i * i * 167 + 977), Font, Brushes.Black, 320, y + 4);
             e.Graphics.DrawString("Reference " + (i * 819 + 1171), Font, Brushes.Black, 463, y + 4);
         }
+        if (animation != null && animation.Enabled)
+            e.Graphics.FillRectangle(Brushes.Teal, 218 + motion * 9, 270, 27, 21);
+    }
+
+    public void Animate(bool enabled)
+    {
+        BeginInvoke((Action)(() =>
+        {
+            if (animation == null)
+            {
+                animation = new System.Windows.Forms.Timer { Interval = 70 };
+                animation.Tick += (s, e) => { motion = (motion + 1) % 18; Invalidate(); };
+            }
+            animation.Enabled = enabled;
+            Invalidate();
+        }));
     }
 
     public static SrezFixture Run()
@@ -276,6 +294,7 @@ try {
     $videoX = $sx + [int][Math]::Floor(($screen.Width - 550) / 2)
     [SrezDesktop]::Click($videoX + 460, $sy + 126)
     Wait-Until 'recording bar appears' { Recorder-Visible }
+    $fixture.Animate($true)
     $bar = [SrezDesktop]::Bounds((Get-Window 'recorder'))
     $region = [Drawing.Rectangle]::FromLTRB($left, $top, $right, $bottom)
     if ($bar.IntersectsWith($region)) { throw 'Recorder controls overlap the recording.' }
@@ -293,6 +312,7 @@ try {
     if (!(Recorder-Visible) -or (Visible 'preview')) { throw 'A normal click stopped recording.' }
     [SrezDesktop]::Click($bar.X + 180, $bar.Y + 23)
     Wait-Until 'recording preview opens after clicking Stop' { Visible 'preview' } 25
+    $fixture.Animate($false)
     $saved = Get-ChildItem $videos -Filter '*.mp4' | Select-Object -First 1
     if (!$saved -or $saved.Length -lt 1024) { throw 'No MP4 after recording.' }
     Wait-Until 'dimmer clears after stop' { ([SrezDesktop]::Pixel($sx + 35, $top + 25)).R -gt 180 }
@@ -329,6 +349,17 @@ try {
     $long = Get-Image $before
     if ($long[0] -ne $shot[0] -or $long[1] -le $shot[1]) { throw 'Scrolling capture did not extend the image.' }
     Write-Host 'Automatic scrolling capture passed.'
+} catch {
+    if ($profileDir) {
+        $cache = Join-Path $profileDir 'MediaCache'
+        if (Test-Path $cache) {
+            Get-ChildItem $cache -Recurse | Select-Object Name, Length | Out-String | Write-Host
+            Get-ChildItem $cache -Filter '*.log' | ForEach-Object {
+                Get-Content $_.FullName -Tail 10 | Write-Host
+            }
+        }
+    }
+    throw
 } finally {
     if ($app -and !$app.HasExited) { Stop-Process -Id $app.Id -Force }
     $env:LOCALAPPDATA = $local

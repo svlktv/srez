@@ -358,6 +358,8 @@ fn capture_process(
             "+empty_moov+default_base_moof",
             "-frag_duration",
             "500000",
+            "-flush_packets",
+            "1",
         ])
         .arg(file)
         .stdin(Stdio::piped())
