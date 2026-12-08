@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
-use crate::ui::{Button, Icon, Style};
+use crate::ui::{Button, Icon, Style, ToolGroup};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 impl App {
@@ -10,7 +10,7 @@ impl App {
 
     pub(super) fn overlay_position(&self, sel: &Selection) -> (Rect, Rect, f32) {
         let width = if sel.editing() {
-            664
+            458
         } else if sel.mode == Mode::Video {
             550
         } else if self.show_repeat_control(sel) {
@@ -19,7 +19,7 @@ impl App {
             454
         };
         let height = if sel.editing() {
-            94
+            50
         } else if sel.mode == Mode::Video {
             145
         } else if sel.mode == Mode::Scroll {
@@ -43,10 +43,15 @@ impl App {
             },
             |(_, screen)| screen,
         );
+        let placement_height = if sel.editing() {
+            height + 2 * (148 + 7)
+        } else {
+            height
+        };
         let sf = sel
             .scale
             .min((screen.w - 16).max(1) as f32 / width as f32)
-            .min((screen.h - 16).max(1) as f32 / height as f32);
+            .min((screen.h - 16).max(1) as f32 / placement_height as f32);
         let s = |x| ui::scale(sf, x);
         let position = capture::placed_toolbar(
             sel.editing().then_some(sel.target),
@@ -59,7 +64,7 @@ impl App {
     }
 
     pub(super) fn overlay_layout(&self, sel: &Selection) -> (Rect, Vec<Button>) {
-        let (panel, _, sf) = self.overlay_position(sel);
+        let (panel, bounds, sf) = self.overlay_position(sel);
         let s = |x| ui::scale(sf, x);
         let item = |x, y, w, h| Rect::new(panel.x + s(x), panel.y + s(y), s(w), s(h));
         let mut buttons = vec![Button::new(
@@ -83,99 +88,83 @@ impl App {
                     },
                 ));
             }
-            for (i, tool) in [
-                Tool::Pen,
-                Tool::Highlight,
-                Tool::Line,
-                Tool::Arrow,
-                Tool::Box,
-                Tool::Ellipse,
-                Tool::Badge,
-                Tool::Text,
-                Tool::BlurBrush,
-                Tool::Blur,
-                Tool::Mask,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (x, group) in [
+                (65, ToolGroup::Brushes),
+                (107, ToolGroup::Shapes),
+                (149, ToolGroup::Redaction),
+            ] {
+                let menu = EditorMenu::Tools(group);
+                let current = group.tools().contains(&sel.tool);
+                let icon = if current { sel.tool } else { group.tools()[0] };
+                let active = sel.editor_menu == Some(menu) || (!sel.move_region && current);
                 buttons.push(Button::new(
-                    item(66 + i as i32 * 34, 8, 32, 38),
+                    item(x, 6, 40, 38),
+                    Action::EditorMenu(menu),
+                    "",
+                    Some(icon.into()),
+                    if active { Style::Active } else { Style::Plain },
+                ));
+            }
+            for (x, tool) in [(192, Tool::Text), (224, Tool::Badge)] {
+                let active = !sel.move_region && sel.tool == tool;
+                buttons.push(Button::new(
+                    item(x, 6, 30, 38),
                     Action::Tool(tool),
                     "",
                     Some(tool.into()),
-                    if sel.tool == tool {
-                        Style::Active
-                    } else {
-                        Style::Plain
-                    },
+                    if active { Style::Active } else { Style::Plain },
                 ));
             }
-            for (i, color) in capture::COLORS.into_iter().enumerate() {
-                let w = if sel.color == color { 24 } else { 22 };
-                buttons.push(Button::new(
-                    item(16 + i as i32 * 24, 59, w, 24),
-                    Action::Color(i),
-                    "",
-                    None,
-                    Style::Swatch(color),
-                ));
-            }
+            let appearance = EditorMenu::Appearance;
             buttons.push(Button::new(
-                item(139, 54, 35, 34),
-                Action::CustomColor,
+                item(258, 7, 33, 36),
+                Action::EditorMenu(appearance),
                 "",
                 Some(Icon::Palette),
-                Style::Quiet,
+                if sel.editor_menu == Some(appearance) {
+                    Style::Active
+                } else {
+                    Style::Quiet
+                },
             ));
-            let (icon, action) = if sel.pin_target.is_some() {
-                (Icon::Confirm, Action::Pin)
-            } else {
-                (Icon::Copy, Action::CopyShot)
-            };
-            buttons.extend([
-                Button::new(
-                    item(478, 9, 30, 36),
-                    Action::Undo,
-                    "",
-                    Some(Icon::Undo),
-                    Style::Plain,
-                ),
-                Button::new(
-                    item(509, 9, 30, 36),
-                    Action::SaveShot,
-                    "",
-                    Some(Icon::Save),
-                    Style::Plain,
-                ),
-                Button::new(
-                    item(540, 9, 30, 36),
-                    if sel.pin_target.is_some() {
+            let pinned = sel.pin_target.is_some();
+            for (x, width, action, icon, style) in [
+                (301, 28, Action::Undo, Icon::Undo, Style::Plain),
+                (330, 28, Action::SaveShot, Icon::Save, Style::Plain),
+                (
+                    359,
+                    28,
+                    if pinned {
                         Action::CopyShot
                     } else {
                         Action::Pin
                     },
-                    "",
-                    Some(if sel.pin_target.is_some() {
-                        Icon::Copy
+                    if pinned { Icon::Copy } else { Icon::Pin },
+                    Style::Plain,
+                ),
+                (
+                    389,
+                    35,
+                    if pinned {
+                        Action::Pin
                     } else {
-                        Icon::Pin
-                    }),
-                    Style::Plain,
+                        Action::CopyShot
+                    },
+                    if pinned { Icon::Confirm } else { Icon::Copy },
+                    Style::Primary,
                 ),
-                Button::new(item(577, 9, 49, 36), action, "", Some(icon), Style::Primary),
-                Button::new(
-                    item(628, 9, 30, 36),
-                    Action::Close,
+                (426, 27, Action::Close, Icon::Close, Style::Plain),
+            ] {
+                buttons.push(Button::new(
+                    item(x, 7, width, 36),
+                    action,
                     "",
-                    Some(Icon::Close),
-                    Style::Plain,
-                ),
-            ]);
-            for action in [Action::StrokeWidth, Action::BlurStrength] {
-                if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
-                    buttons.push(Button::new(track, action, "", None, Style::Plain));
-                }
+                    Some(icon),
+                    style,
+                ));
+            }
+            if let Some((popover, menu)) = Self::editor_popover(sel, panel, bounds, sf) {
+                Self::editor_menu_buttons(&mut buttons, sel, popover, menu, sf);
             }
         } else {
             buttons.extend([
@@ -346,19 +335,111 @@ impl App {
         (panel, buttons)
     }
 
-    pub(super) fn editor_slider(tool: Tool, panel: Rect, sf: f32, action: Action) -> Option<Rect> {
+    pub(super) fn editor_popover(
+        sel: &Selection,
+        panel: Rect,
+        bounds: Rect,
+        sf: f32,
+    ) -> Option<(Rect, EditorMenu)> {
+        let menu = sel.editor_menu?;
         let s = |x| ui::scale(sf, x);
-        let (x, w) = match (tool, action) {
-            (Tool::BlurBrush, Action::StrokeWidth) => (290, 76),
-            (Tool::BlurBrush, Action::BlurStrength) => (519, 84),
-            (Tool::Blur, Action::BlurStrength) => (300, 284),
-            (
-                Tool::Pen | Tool::Highlight | Tool::Line | Tool::Arrow | Tool::Box | Tool::Ellipse,
-                Action::StrokeWidth,
-            ) => (300, 284),
-            _ => return None,
+        let (anchor, width, height) = match menu {
+            EditorMenu::Tools(group) => {
+                let x = match group {
+                    ToolGroup::Brushes => 85,
+                    ToolGroup::Shapes => 127,
+                    ToolGroup::Redaction => 169,
+                };
+                (x, 176, 12 + 34 * group.tools().len() as i32)
+            }
+            EditorMenu::Appearance => {
+                let rows = [Action::StrokeWidth, Action::BlurStrength]
+                    .into_iter()
+                    .filter(|&action| slider_row(sel.tool, action).is_some())
+                    .count() as i32;
+                (274, 250, 48 + 35 * rows)
+            }
         };
-        Some(Rect::new(panel.x + s(x), panel.y + s(59), s(w), s(25)))
+        let w = s(width);
+        let h = s(height);
+        let above = panel.y - s(7) - h;
+        let below = panel.bottom() + s(7);
+        let prefer_above = panel.bottom() <= sel.target.y;
+        let y = if above >= bounds.y && (prefer_above || below + h > bounds.bottom()) {
+            above
+        } else {
+            below.min(bounds.bottom() - h).max(bounds.y)
+        };
+        let x = (panel.x + s(anchor) - w / 2).clamp(bounds.x, (bounds.right() - w).max(bounds.x));
+        Some((Rect::new(x, y, w, h), menu))
+    }
+
+    fn editor_menu_buttons(
+        buttons: &mut Vec<Button>,
+        sel: &Selection,
+        popover: Rect,
+        menu: EditorMenu,
+        sf: f32,
+    ) {
+        let s = |x| ui::scale(sf, x);
+        let item = |x, y, w, h| Rect::new(popover.x + s(x), popover.y + s(y), s(w), s(h));
+        match menu {
+            EditorMenu::Tools(group) => {
+                for (i, &tool) in group.tools().iter().enumerate() {
+                    let style = if sel.tool == tool {
+                        Style::Active
+                    } else {
+                        Style::Plain
+                    };
+                    buttons.push(Button::new(
+                        item(6, 6 + i as i32 * 34, 164, 34),
+                        Action::Tool(tool),
+                        tool.name(),
+                        Some(tool.into()),
+                        style,
+                    ));
+                }
+            }
+            EditorMenu::Appearance => {
+                for (i, color) in capture::COLORS.into_iter().enumerate() {
+                    buttons.push(Button::new(
+                        item(12 + i as i32 * 33, 8, 29, 29),
+                        Action::Color(i),
+                        "",
+                        None,
+                        Style::Swatch(color),
+                    ));
+                }
+                buttons.push(Button::new(
+                    item(183, 7, 55, 33),
+                    Action::CustomColor,
+                    "",
+                    Some(Icon::Palette),
+                    Style::Quiet,
+                ));
+                for action in [Action::StrokeWidth, Action::BlurStrength] {
+                    if let Some(track) = Self::editor_slider(sel.tool, popover, sf, action) {
+                        buttons.push(Button::new(track, action, "", None, Style::Plain));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn editor_slider(
+        tool: Tool,
+        popover: Rect,
+        sf: f32,
+        action: Action,
+    ) -> Option<Rect> {
+        let s = |x| ui::scale(sf, x);
+        let row = slider_row(tool, action)?;
+        Some(Rect::new(
+            popover.x + s(116),
+            popover.y + s(44 + row * 35),
+            s(81),
+            s(27),
+        ))
     }
 
     pub(super) fn settings_action(&self, p: Point, area: Rect) -> Option<crate::settings::Control> {
@@ -371,35 +452,29 @@ impl App {
     pub(super) fn record_layout(&self) -> Vec<Button> {
         let s = |x| ui::scale(self.bar_scale, x);
         if let Some(scroll) = &self.scroll {
-            let (action, text) = if scroll.auto.is_some() {
-                (Action::ManualScroll, "Вручную")
-            } else {
-                (Action::AppendScroll, "Добавить кадр")
-            };
-            return [
-                (15, 137, action, text, Style::Quiet),
-                (
-                    157,
-                    125,
-                    Action::FinishScroll,
-                    "Скопировать",
-                    Style::Primary,
-                ),
-                (288, 79, Action::CancelScroll, "Отмена", Style::Plain),
-            ]
-            .into_iter()
-            .map(|(x, w, action, text, style)| {
-                let mut button = Button::new(
-                    Rect::new(s(x), s(48), s(w), s(32)),
-                    action,
-                    text,
-                    None,
-                    style,
-                );
-                button.light = true;
-                button
-            })
-            .collect();
+            let automatic = matches!(scroll.drive, ScrollDrive::Auto(_));
+            let x = if automatic { 136 } else { 15 };
+            let mut items = vec![
+                (x, 125, Action::FinishScroll, "Скопировать", Style::Primary),
+                (x + 130, 79, Action::CancelScroll, "Отмена", Style::Plain),
+            ];
+            if automatic {
+                items.push((15, 113, Action::ManualScroll, "Вручную", Style::Quiet));
+            }
+            return items
+                .into_iter()
+                .map(|(x, w, action, text, style)| {
+                    let mut button = Button::new(
+                        Rect::new(s(x), s(48), s(w), s(32)),
+                        action,
+                        text,
+                        None,
+                        style,
+                    );
+                    button.light = true;
+                    button
+                })
+                .collect();
         }
         let text = if self.record.as_ref().is_some_and(|r| r.stopping) {
             "Сохраняем"
@@ -744,7 +819,11 @@ impl App {
         let (panel, buttons) = self.overlay_layout(sel);
         let (_, bounds, sf) = self.overlay_position(sel);
         let s = |x| ui::scale(sf, x);
-        round(dc, panel, s(14), srez_ui::PAPER, srez_ui::RULE);
+        let menu = Self::editor_popover(sel, panel, bounds, sf);
+        round(dc, panel, s(16), srez_ui::PAPER, srez_ui::RULE);
+        if let Some((popover, _)) = menu {
+            round(dc, popover, s(12), srez_ui::PAPER, srez_ui::RULE);
+        }
         for button in &buttons {
             if !matches!(button.action, Action::StrokeWidth | Action::BlurStrength) {
                 button.paint(dc, sel.hover, sf);
@@ -785,55 +864,17 @@ impl App {
         if sel.editing() {
             fill(
                 dc,
-                Rect::new(panel.x + s(14), panel.y + s(49), panel.w - s(28), 1),
+                Rect::new(panel.x + s(296), panel.y + s(13), 1, s(24)),
                 srez_ui::RULE,
             );
-            fill(
-                dc,
-                Rect::new(panel.x + s(471), panel.y + s(14), 1, s(25)),
-                srez_ui::RULE,
-            );
-            if let Some(index) = capture::COLORS.iter().position(|color| *color == sel.color) {
-                outline(
-                    dc,
-                    Rect::new(
-                        panel.x + s(18 + index as i32 * 24),
-                        panel.y + s(61),
-                        s(20),
-                        s(20),
-                    ),
-                    srez_ui::ACCENT,
-                    1,
-                );
+            let tint = Rect::new(panel.x + s(268), panel.y + s(36), s(13), s(3));
+            round(dc, tint, s(1), sel.color, sel.color);
+            if let Some((popover, EditorMenu::Appearance)) = menu {
+                Self::paint_appearance(dc, sel, popover, sf);
             }
-            let color_preview = Rect::new(panel.x + s(147), panel.y + s(81), s(19), s(3));
-            fill(dc, color_preview, sel.color);
-            let (stroke_label, stroke, stroke_min, stroke_max) = sel.stroke_measure();
-            for (action, name, value, min, max) in [
-                (
-                    Action::StrokeWidth,
-                    stroke_label,
-                    stroke,
-                    stroke_min,
-                    stroke_max,
-                ),
-                (Action::BlurStrength, "Размытие", sel.blur, 3, 40),
-            ] {
-                if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
-                    let title = Rect::new(track.x - s(102), track.y, s(99), track.h);
-                    label(dc, title, name, s(13), false, srez_ui::INK, false);
-                    ui::light_slider(dc, track, (value - min) as f64 / (max - min) as f64, sf);
-                    label(
-                        dc,
-                        Rect::new(track.right() + s(8), track.y, s(49), track.h),
-                        &format!("{} px", value),
-                        s(12),
-                        false,
-                        srez_ui::MUTED,
-                        false,
-                    );
-                }
-            }
+        }
+        if menu.is_some() {
+            return;
         }
         let caption = ui::hit(&buttons, sel.hover).and_then(|action| match action {
             Action::Edit => Some("Снимок с разметкой"),
@@ -842,6 +883,8 @@ impl App {
             Action::MoveRegion => Some("Переместить область · Пробел"),
             Action::Start => Some("Начать запись · Enter"),
             Action::Tool(tool) => Some(tool.label()),
+            Action::EditorMenu(EditorMenu::Tools(group)) => Some(group.label()),
+            Action::EditorMenu(EditorMenu::Appearance) => Some("Цвет и толщина"),
             Action::Pin if sel.pin_target.is_some() => Some("Применить к снимку"),
             Action::Pin => Some("Закрепить поверх окон"),
             Action::Undo => Some("Отменить · Ctrl+Z"),
@@ -860,6 +903,49 @@ impl App {
             let bubble = Rect::new(panel.x + (panel.w - s(204)) / 2, y, s(204), s(28));
             round(dc, bubble, s(7), srez_ui::PAPER, srez_ui::RULE);
             label(dc, bubble, caption, s(12), false, srez_ui::INK, true);
+        }
+    }
+
+    fn paint_appearance(dc: HDC, sel: &Selection, popover: Rect, sf: f32) {
+        let s = |x| ui::scale(sf, x);
+        if let Some(index) = capture::COLORS.iter().position(|color| *color == sel.color) {
+            outline(
+                dc,
+                Rect::new(
+                    popover.x + s(14 + index as i32 * 33),
+                    popover.y + s(10),
+                    s(25),
+                    s(25),
+                ),
+                srez_ui::ACCENT,
+                1,
+            );
+        }
+        let (stroke_label, stroke, stroke_min, stroke_max) = sel.stroke_measure();
+        for (action, name, value, min, max) in [
+            (
+                Action::StrokeWidth,
+                stroke_label,
+                stroke,
+                stroke_min,
+                stroke_max,
+            ),
+            (Action::BlurStrength, "Размытие", sel.blur, 3, 40),
+        ] {
+            if let Some(track) = Self::editor_slider(sel.tool, popover, sf, action) {
+                let title = Rect::new(popover.x + s(13), track.y, s(99), track.h);
+                label(dc, title, name, s(12), false, srez_ui::INK, false);
+                ui::light_slider(dc, track, (value - min) as f64 / (max - min) as f64, sf);
+                label(
+                    dc,
+                    Rect::new(track.right() + s(8), track.y, s(38), track.h),
+                    &format!("{} px", value),
+                    s(11),
+                    false,
+                    srez_ui::MUTED,
+                    false,
+                );
+            }
         }
     }
 
@@ -1154,5 +1240,23 @@ fn draw_mark_preview(dc: HDC, mark: &Mark, sel: &Selection, dirty: Rect) {
             }
         }
         Mark::Text(..) => {}
+    }
+}
+
+fn slider_row(tool: Tool, action: Action) -> Option<i32> {
+    match (tool, action) {
+        (Tool::BlurBrush, Action::BlurStrength) => Some(1),
+        (Tool::Blur, Action::BlurStrength) => Some(0),
+        (
+            Tool::Pen
+            | Tool::Highlight
+            | Tool::Line
+            | Tool::Arrow
+            | Tool::Box
+            | Tool::Ellipse
+            | Tool::BlurBrush,
+            Action::StrokeWidth,
+        ) => Some(0),
+        _ => None,
     }
 }

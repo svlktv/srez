@@ -19,14 +19,14 @@ pub enum Tool {
     Mask,
 }
 impl Tool {
-    pub fn label(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Pen => "Перо",
             Self::Highlight => "Маркер",
-            Self::Line => "Линия · Shift — 45°",
-            Self::Arrow => "Стрелка · Shift — 45°",
-            Self::Box => "Рамка · Shift — квадрат",
-            Self::Ellipse => "Эллипс · Shift — круг",
+            Self::Line => "Линия",
+            Self::Arrow => "Стрелка",
+            Self::Box => "Рамка",
+            Self::Ellipse => "Эллипс",
             Self::Badge => "Нумерация шагов",
             Self::Text => "Текст",
             Self::Blur => "Размытие области",
@@ -34,6 +34,47 @@ impl Tool {
             Self::Mask => "Заливка",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Line => "Линия · Shift — 45°",
+            Self::Arrow => "Стрелка · Shift — 45°",
+            Self::Box => "Рамка · Shift — квадрат",
+            Self::Ellipse => "Эллипс · Shift — круг",
+            _ => self.name(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolGroup {
+    Brushes,
+    Shapes,
+    Redaction,
+}
+
+impl ToolGroup {
+    pub fn tools(self) -> &'static [Tool] {
+        match self {
+            Self::Brushes => &[Tool::Pen, Tool::Highlight, Tool::BlurBrush],
+            Self::Shapes => &[Tool::Box, Tool::Ellipse, Tool::Line, Tool::Arrow],
+            Self::Redaction => &[Tool::Blur, Tool::Mask],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brushes => "Кисти",
+            Self::Shapes => "Фигуры",
+            Self::Redaction => "Скрыть данные",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditorMenu {
+    Tools(ToolGroup),
+    Appearance,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -93,11 +134,11 @@ pub enum Action {
     Video,
     Scroll,
     BeginScroll,
-    AppendScroll,
     ManualScroll,
     FinishScroll,
     CancelScroll,
     Tool(Tool),
+    EditorMenu(EditorMenu),
     Color(usize),
     Undo,
     Pin,
@@ -205,6 +246,16 @@ impl Button {
         }
         round(dc, r, s(7), bg, edge);
         match (self.icon, self.caption.is_empty()) {
+            (Some(icon), true)
+                if matches!(self.action, Action::EditorMenu(EditorMenu::Tools(_))) =>
+            {
+                let center = center(r, s(18), s(18)).offset(-s(5), 0);
+                draw_icon(dc, icon, center, fg, bg);
+                let p = Point::new(r.right() - s(13), r.y + r.h / 2);
+                let mid = Point::new(p.x + s(3), p.y + s(3));
+                line(dc, p, mid, fg, 1);
+                line(dc, mid, Point::new(p.x + s(6), p.y), fg, 1);
+            }
             (Some(icon), true) => draw_icon(dc, icon, center(r, s(19), s(19)), fg, bg),
             (Some(icon), false) => {
                 draw_icon(

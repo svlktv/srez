@@ -12,7 +12,7 @@ use crate::export::{Clip, Format, Profile};
 use crate::native::*;
 use crate::palette::{self, Picker, Surface};
 use crate::scroll::{Append, AutoProgress, ScrollStack, ScrollStep};
-use crate::ui::{self, Action, Tool};
+use crate::ui::{self, Action, EditorMenu, Tool};
 use crate::updates;
 use crate::video::{self, Event, Recording};
 use std::cell::RefCell;
@@ -48,6 +48,7 @@ const MAIN_HOTKEY: i32 = 100;
 const PIN_HOTKEY: i32 = 101;
 const SCROLL_TIMER: usize = 3;
 const SCROLL_SETTLE_MS: u32 = 350;
+const SCROLL_SAMPLE_MS: u32 = 160;
 
 thread_local! { static STATE:RefCell<Option<App>>=const {RefCell::new(None)}; }
 
@@ -74,13 +75,14 @@ struct Selection {
     drawing: Option<Mark>,
     drawing_origin: Point,
     tool: Tool,
+    editor_menu: Option<EditorMenu>,
     color: Color,
     stroke_width: u32,
     highlight_width: u32,
     blur_width: u32,
     blur: u32,
     blur_selection: Option<usize>,
-    slider_drag: Option<Action>,
+    slider_drag: Option<(Action, Rect)>,
     fps: u32,
     mic: bool,
     sound: bool,
@@ -135,6 +137,7 @@ impl Selection {
             return;
         }
         self.mode = mode;
+        self.editor_menu = None;
         self.target = Rect::default();
         self.pixels = None;
         self.rendered = None;
@@ -396,9 +399,16 @@ struct Rec {
 }
 struct ScrollCapture {
     region: Rect,
+    source: HWND,
     frames: ScrollStack,
-    auto: Option<(HWND, AutoProgress)>,
+    drive: ScrollDrive,
     status: &'static str,
+}
+
+enum ScrollDrive {
+    Auto(AutoProgress),
+    Manual,
+    Stopped,
 }
 
 struct App {
@@ -1158,12 +1168,8 @@ impl App {
     }
 
     fn show_capture(&mut self) {
-        if let Some(scroll) = &self.scroll {
-            if scroll.auto.is_some() {
-                self.finish_scroll("Длинный снимок скопирован.");
-            } else {
-                self.append_scroll();
-            }
+        if self.scroll.is_some() {
+            self.finish_scroll("Снимок скопирован.");
             return;
         }
         if self.record.is_some() {
@@ -1208,6 +1214,7 @@ impl App {
             drawing: None,
             drawing_origin: Point::default(),
             tool: Tool::Pen,
+            editor_menu: None,
             color: self.config.mark_color,
             stroke_width: self.config.stroke_width,
             highlight_width: self.config.highlight_width,
@@ -1230,6 +1237,9 @@ impl App {
             return;
         };
         let (panel, buttons) = self.overlay_layout(selection);
+        let (_, bounds, sf) = self.overlay_position(selection);
+        let in_menu = Self::editor_popover(selection, panel, bounds, sf)
+            .is_some_and(|(area, _)| area.contains(p));
         let icon = if let Some(drag) = selection.shape_drag {
             mark_cursor(drag.handle)
         } else if let Some(drag) = selection.region_drag {
@@ -1239,7 +1249,7 @@ impl App {
         {
             IDC_SIZEALL
         } else if selection.drawing.is_none() {
-            if panel.contains(p) {
+            if panel.contains(p) || in_menu {
                 IDC_ARROW
             } else {
                 selection
@@ -1318,7 +1328,26 @@ impl App {
                 return;
             };
             let (panel, buttons) = self.overlay_layout(selection);
+            let (_, bounds, sf) = self.overlay_position(selection);
+            let in_menu = Self::editor_popover(selection, panel, bounds, sf)
+                .is_some_and(|(area, _)| area.contains(p));
             if let Some(action) = ui::hit(&buttons, p) {
+                if !matches!(
+                    action,
+                    Action::EditorMenu(_)
+                        | Action::StrokeWidth
+                        | Action::BlurStrength
+                        | Action::Color(_)
+                ) && self
+                    .selection
+                    .as_mut()
+                    .unwrap()
+                    .editor_menu
+                    .take()
+                    .is_some()
+                {
+                    invalidate(hwnd);
+                }
                 if action == Action::MovePanel {
                     let selection = self.selection.as_mut().unwrap();
                     selection.toolbar_drag = Some(Point::new(p.x - panel.x, p.y - panel.y));
@@ -1330,10 +1359,14 @@ impl App {
                 }
                 return;
             }
-            if panel.contains(p) {
+            if panel.contains(p) || in_menu {
                 return;
             }
             let selection = self.selection.as_mut().unwrap();
+            if selection.editor_menu.take().is_some() {
+                invalidate(hwnd);
+                return;
+            }
             let space = unsafe { GetKeyState(VK_SPACE as i32) < 0 };
             if let Some(hit) = selection.edit_handle(p, space) {
                 match hit {
@@ -1500,10 +1533,9 @@ impl App {
             let Some(sel) = self.selection.as_ref() else {
                 return;
             };
-            let (panel, _, sf) = self.overlay_position(sel);
-            let slider = sel.slider_drag.and_then(|action| {
-                Self::editor_slider(sel.tool, panel, sf, action).map(|rect| (action, rect))
-            });
+            let (panel, bounds, sf) = self.overlay_position(sel);
+            let popover = Self::editor_popover(sel, panel, bounds, sf).map(|(area, _)| area);
+            let slider = sel.slider_drag;
             let sel = self.selection.as_mut().unwrap();
             let was = sel.hover;
             let old = sel.target;
@@ -1622,6 +1654,9 @@ impl App {
                 }
                 if panel.contains(was) || panel.contains(p) {
                     invalidate_area(hwnd, panel.inset(-ui::scale(sf, 39)));
+                }
+                if let Some(area) = popover.filter(|area| area.contains(was) || area.contains(p)) {
+                    invalidate_area(hwnd, area);
                 }
             }
         } else {
@@ -1801,9 +1836,8 @@ impl App {
             Action::Video => self.set_mode(Mode::Video),
             Action::Scroll => self.set_mode(Mode::Scroll),
             Action::BeginScroll => self.begin_scroll(),
-            Action::AppendScroll => self.append_scroll(),
-            Action::ManualScroll => self.manual_scroll("Прокрути ниже и нажми «Добавить кадр»."),
-            Action::FinishScroll => self.finish_scroll("Длинный снимок скопирован."),
+            Action::ManualScroll => self.manual_scroll(),
+            Action::FinishScroll => self.finish_scroll("Снимок скопирован."),
             Action::CancelScroll => self.cancel_scroll(),
             Action::Close => {
                 if self.selection.is_some() {
@@ -1821,10 +1855,17 @@ impl App {
             Action::Tool(tool) => {
                 if let Some(sel) = self.selection.as_mut() {
                     sel.tool = tool;
+                    sel.editor_menu = None;
                     sel.move_region = false;
                     if tool != Tool::Blur {
                         sel.blur_selection = None;
                     }
+                    invalidate(self.overlay);
+                }
+            }
+            Action::EditorMenu(menu) => {
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.editor_menu = (sel.editor_menu != Some(menu)).then_some(menu);
                     invalidate(self.overlay);
                 }
             }
@@ -1871,10 +1912,16 @@ impl App {
             Action::SaveShot => self.save_shot(),
             Action::BlurStrength | Action::StrokeWidth => {
                 if let Some(sel) = self.selection.as_ref() {
-                    let (panel, _, sf) = self.overlay_position(sel);
-                    if let Some(track) = Self::editor_slider(sel.tool, panel, sf, action) {
+                    let (panel, bounds, sf) = self.overlay_position(sel);
+                    if let Some(track) =
+                        Self::editor_popover(sel, panel, bounds, sf).and_then(|(popover, menu)| {
+                            (menu == EditorMenu::Appearance)
+                                .then(|| Self::editor_slider(sel.tool, popover, sf, action))
+                                .flatten()
+                        })
+                    {
                         let sel = self.selection.as_mut().unwrap();
-                        sel.slider_drag = Some(action);
+                        sel.slider_drag = Some((action, track));
                         set_edit_param(sel, action, track, p);
                         unsafe {
                             SetCapture(self.overlay);
@@ -2025,6 +2072,13 @@ impl App {
         if hwnd == self.overlay {
             if key == VK_ESCAPE {
                 if let Some(sel) = self.selection.as_mut() {
+                    if sel.editor_menu.take().is_some() {
+                        if sel.slider_drag.take().is_some() {
+                            unsafe { ReleaseCapture() };
+                        }
+                        invalidate(hwnd);
+                        return true;
+                    }
                     if sel.cancel_shape_drag() {
                         unsafe { ReleaseCapture() };
                         invalidate(hwnd);
@@ -2612,34 +2666,41 @@ impl App {
         let source = unsafe { GetAncestor(WindowFromPoint(scroll_point(region)), GA_ROOT) };
         self.scroll = Some(ScrollCapture {
             region,
+            source,
             frames: ScrollStack::new(frame),
-            auto: Some((source, AutoProgress::default())),
-            status: "Прокручиваем и собираем снимок…",
+            drive: ScrollDrive::Auto(AutoProgress::default()),
+            status: "Снимаем страницу…",
         });
         place(self.recorder, bar, true);
         if unsafe { SetTimer(self.service, SCROLL_TIMER, SCROLL_SETTLE_MS, None) } == 0
-            || !self.scroll_down()
+            || !self.scroll_wheel()
         {
-            self.manual_scroll("Автопрокрутка недоступна. Прокрути вручную.");
+            self.manual_scroll();
         }
     }
 
     fn scroll_window(&self) -> Option<(HWND, POINT)> {
         let scroll = self.scroll.as_ref()?;
-        let (source, _) = scroll.auto.as_ref()?;
         let point = scroll_point(scroll.region);
         let target = unsafe { WindowFromPoint(point) };
-        if source.is_null() || unsafe { GetAncestor(target, GA_ROOT) } != *source {
+        if scroll.source.is_null() || unsafe { GetAncestor(target, GA_ROOT) } != scroll.source {
             return None;
         }
         Some((target, point))
     }
 
-    fn scroll_down(&self) -> bool {
+    fn scroll_wheel(&self) -> bool {
+        let Some(ScrollCapture {
+            drive: ScrollDrive::Auto(progress),
+            ..
+        }) = &self.scroll
+        else {
+            return false;
+        };
         let Some((target, point)) = self.scroll_window() else {
             return false;
         };
-        let delta = (-(WHEEL_DELTA as i16) as u16 as usize) << 16;
+        let delta = (progress.wheel_delta() as u16 as usize) << 16;
         let position = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);
         unsafe { PostMessageW(target, WM_MOUSEWHEEL, delta, position as LPARAM) != 0 }
     }
@@ -2659,28 +2720,60 @@ impl App {
     }
 
     fn scroll_tick(&mut self) {
-        if !self
-            .scroll
-            .as_ref()
-            .is_some_and(|scroll| scroll.auto.is_some())
-        {
+        let Some(scroll) = &self.scroll else { return };
+        if matches!(scroll.drive, ScrollDrive::Stopped) {
             return;
         }
+        let manual = matches!(scroll.drive, ScrollDrive::Manual);
         if self.scroll_window().is_none() {
-            self.manual_scroll("Окно сменилось. Вернись к нему и прокрути вручную.");
+            if manual {
+                self.scroll_status("Открой исходное окно, чтобы продолжить.");
+            } else {
+                self.stop_scroll("Окно сменилось. Можно скопировать готовую часть.");
+            }
             return;
         }
         let Some(frame) = self.scroll_frame() else {
-            self.manual_scroll("Не удалось получить кадр. Можно продолжить вручную.");
+            self.stop_scroll("Захват прервался. Можно скопировать готовую часть.");
             return;
         };
         let scroll = self.scroll.as_mut().unwrap();
-        let result = scroll.frames.push(frame);
-        match scroll.auto.as_mut().unwrap().1.after(result) {
+        let result = if matches!(&scroll.drive, ScrollDrive::Auto(progress) if progress.rewinding())
+        {
+            if scroll.frames.matches_previous(&frame) {
+                Append::Same
+            } else {
+                Append::NoOverlap
+            }
+        } else {
+            scroll.frames.push(frame)
+        };
+        if result == Append::Added {
+            invalidate(self.recorder);
+        }
+        let ScrollDrive::Auto(progress) = &mut scroll.drive else {
+            match result {
+                Append::Added | Append::Same => {
+                    self.scroll_status("Прокручивай страницу вниз. Кадры добавляются сами.")
+                }
+                Append::NoOverlap => {
+                    self.scroll_status("Этот участок пропущен. Снятое можно скопировать.")
+                }
+                Append::Limit => self.stop_scroll("Достигнут предел размера снимка."),
+            }
+            return;
+        };
+        match progress.after(result) {
             ScrollStep::Advance => {
-                invalidate(self.recorder);
-                if !self.scroll_down() {
-                    self.manual_scroll("Автопрокрутка остановилась. Можно продолжить вручную.");
+                self.scroll_status("Снимаем страницу…");
+                if !self.scroll_wheel() {
+                    self.stop_scroll("Прокрутка прервалась. Можно скопировать готовую часть.");
+                }
+            }
+            ScrollStep::Rewind => {
+                self.scroll_status("Пробуем прокрутить меньшим шагом…");
+                if !self.scroll_wheel() {
+                    self.stop_scroll("Дальше снять не удалось. Можно скопировать готовую часть.");
                 }
             }
             ScrollStep::Resample => {}
@@ -2689,36 +2782,41 @@ impl App {
             } else {
                 "Длинный снимок скопирован."
             }),
-            ScrollStep::Manual => self.manual_scroll(if result == Append::Same {
-                "Страница не сдвинулась. Попробуй прокрутить вручную."
-            } else {
-                "Кадры не совпали. Вернись чуть выше и добавь кадр."
-            }),
+            ScrollStep::Manual => self.manual_scroll(),
+            ScrollStep::Stop => {
+                self.stop_scroll("Дальше снять не удалось. Можно скопировать готовую часть.")
+            }
         }
     }
 
-    fn manual_scroll(&mut self, status: &'static str) {
-        unsafe { KillTimer(self.service, SCROLL_TIMER) };
-        if let Some(scroll) = self.scroll.as_mut() {
-            scroll.auto = None;
+    fn scroll_status(&mut self, status: &'static str) {
+        if let Some(scroll) = self
+            .scroll
+            .as_mut()
+            .filter(|scroll| scroll.status != status)
+        {
             scroll.status = status;
             invalidate(self.recorder);
         }
     }
 
-    fn append_scroll(&mut self) {
-        let frame = self.scroll_frame();
-        let Some(scroll) = self.scroll.as_mut() else {
-            return;
-        };
-        scroll.status = match frame.map(|frame| scroll.frames.push(frame)) {
-            Some(Append::Added) => "Добавлено. Прокрути дальше или скопируй снимок.",
-            Some(Append::Same) => "Кадр тот же. Прокрути ниже и добавь кадр.",
-            Some(Append::NoOverlap) => "Кадры не совпали. Вернись чуть выше и добавь кадр.",
-            Some(Append::Limit) => "Достигнут предел размера. Можно скопировать снимок.",
-            None => "Не удалось получить кадр.",
-        };
-        invalidate(self.recorder);
+    fn manual_scroll(&mut self) {
+        if let Some(scroll) = &mut self.scroll {
+            scroll.drive = ScrollDrive::Manual;
+            if unsafe { SetTimer(self.service, SCROLL_TIMER, SCROLL_SAMPLE_MS, None) } != 0 {
+                self.scroll_status("Прокручивай страницу вниз. Кадры добавляются сами.");
+            } else {
+                self.stop_scroll("Захват прервался. Можно скопировать готовую часть.");
+            }
+        }
+    }
+
+    fn stop_scroll(&mut self, status: &'static str) {
+        unsafe { KillTimer(self.service, SCROLL_TIMER) };
+        if let Some(scroll) = &mut self.scroll {
+            scroll.drive = ScrollDrive::Stopped;
+        }
+        self.scroll_status(status);
     }
 
     fn finish_scroll(&mut self, status: &'static str) {
@@ -2726,7 +2824,7 @@ impl App {
             return;
         };
         if let Err(error) = copy_image(self.service, scroll.frames.image()) {
-            self.manual_scroll("Не удалось скопировать. Попробуй ещё раз.");
+            self.stop_scroll("Не удалось скопировать. Попробуй ещё раз.");
             self.notice(&error);
             return;
         }
