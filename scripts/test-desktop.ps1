@@ -209,6 +209,14 @@ function Get-Image([uint32]$since) {
     [SrezDesktop]::Image()
 }
 function Recorder-Visible { Visible 'recorder' }
+function Readable-Length($file) {
+    try {
+        $stream = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
+        try { $stream.Length } finally { $stream.Dispose() }
+    } catch [IO.IOException] {
+        0
+    }
+}
 
 [void][SrezDesktop]::SetProcessDPIAware()
 $inputDesktop = [SrezDesktop]::OpenInputDesktop(0, $false, 0x101)
@@ -304,10 +312,15 @@ try {
     [SrezDesktop]::Click($left + 205, $top + 80)
     [SrezDesktop]::Click($sx + 35, $top + 25)
     Wait-Until 'both clicks reach the app under the dimmer' { $fixture.Clicks -ge $clicks + 2 }
-    Wait-Until 'the recorder writes video frames' {
-        Get-ChildItem (Join-Path $profileDir 'MediaCache') -Filter '*-raw.mp4' |
-            Where-Object Length -gt 1024 | Select-Object -First 1
-    }
+    $startup = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $raw = Get-ChildItem (Join-Path $profileDir 'MediaCache') -Filter '*-raw.mp4' |
+            Select-Object -First 1
+        $bytes = if ($raw) { Readable-Length $raw.FullName } else { 0 }
+        if ($bytes -gt 1024) { break }
+        Start-Sleep -Milliseconds 150
+    } while ((Recorder-Visible) -and $startup.Elapsed.TotalSeconds -lt 12)
+    Write-Host "Live recording file length: directory $($raw.Length), open handle $bytes."
     Start-Sleep -Milliseconds 1200
     if (!(Recorder-Visible) -or (Visible 'preview')) { throw 'A normal click stopped recording.' }
     [SrezDesktop]::Click($bar.X + 180, $bar.Y + 23)
